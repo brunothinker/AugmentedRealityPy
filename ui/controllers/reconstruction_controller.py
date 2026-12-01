@@ -5,7 +5,10 @@ from pathlib import Path
 from typing import Any
 
 from src.reconstruction.mono_reconstruction import run_mono_reconstruction
-from src.reconstruction.stereo_reconstruction import run_stereo_reconstruction
+from src.reconstruction.stereo_reconstruction import (
+    resolve_stereo_subfolders,
+    run_stereo_reconstruction,
+)
 from src.reconstruction.utils.pipeline_runner import resolve_default_config_path
 from ui.components.execution_dialog import ExecutionDialog
 from ui.controllers.base_controller import BaseController, JobContext
@@ -47,6 +50,7 @@ class _BaseReconstructionController(BaseController):
         dialog: ExecutionDialog | None,
         cancel_event: threading.Event,
     ) -> Callable[[float | None, str], None] | None:
+        """Cria um callback de progresso protegido contra cancelamento para o diálogo."""
         if dialog is None:
             return None
         return self.make_checked_status_progress(dialog.update_progress, cancel_event)
@@ -57,6 +61,7 @@ class _BaseReconstructionController(BaseController):
         use_default_config: bool,
         custom_path_key: str,
     ) -> tuple[bool, Path | None]:
+        """Resolve e valida o arquivo YAML de configuração (padrão ou customizado)."""
         if use_default_config:
             default_cfg = resolve_default_config_path()
             if not default_cfg.is_file():
@@ -175,34 +180,37 @@ class StereoReconstructionController(_BaseReconstructionController):
     def validate_and_prepare(
         self, ctx: JobContext, params: StereoReconstructionParams
     ) -> dict[str, Any] | None:
-        """Valida pastas esquerda/direita, baseline, destino e YAML para reconstrução estéreo.
+        """Valida pasta raiz (2 subpastas), baseline, destino e YAML para reconstrução estéreo.
 
         Args:
             ctx: Contexto da interface contendo os caminhos selecionados.
             params: Parâmetros da reconstrução estéreo.
 
         Returns:
-            Plano de execução com left_dir, right_dir, out_dir, baseline e config_path, ou None.
+            Plano de execução com in_dir, left_dir, right_dir, out_dir, baseline e
+            config_path, ou None caso alguma validação falhe.
         """
         proj_name = self.validate_project_name(ctx.page, params.project_name)
         if not proj_name:
             return None
 
-        cam_left_dir = ctx.selected_paths.get("stereo_rec_left")
-        cam_right_dir = ctx.selected_paths.get("stereo_rec_right")
-        if (
-            not cam_left_dir
-            or not cam_left_dir.exists()
-            or not cam_right_dir
-            or not cam_right_dir.exists()
-        ):
-            self.show_toast(
-                ctx.page,
-                "Selecione ambas as pastas de câmeras (Esquerda e Direita)!",
-                True,
-            )
+        # Verifica se a pasta raiz do par estéreo foi selecionada e existe
+        stereo_root_dir = self.validate_path_exists(
+            ctx.page,
+            ctx.selected_paths.get("stereo_rec_root"),
+            "Selecione a pasta raiz contendo as 2 subpastas do par estéreo!",
+        )
+        if not stereo_root_dir:
             return None
 
+        # Detecta e valida automaticamente as 2 subpastas de imagens dentro da raiz
+        try:
+            cam_left_dir, cam_right_dir = resolve_stereo_subfolders(stereo_root_dir)
+        except (FileNotFoundError, ValueError) as exc:
+            self.show_toast(ctx.page, str(exc), True)
+            return None
+
+        # Valida o valor numérico da baseline em metros
         try:
             baseline = float(params.baseline_str.replace(",", "."))
             if baseline <= 0:
@@ -230,6 +238,7 @@ class StereoReconstructionController(_BaseReconstructionController):
             return None
 
         return {
+            "in_dir": stereo_root_dir,
             "left_dir": cam_left_dir,
             "right_dir": cam_right_dir,
             "out_dir": out_dir,

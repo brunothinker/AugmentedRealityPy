@@ -21,6 +21,20 @@ def _build_yaml_config_controls(
     selected_paths: dict[str, Any],
     config_path_key: str,
 ) -> tuple[ft.Checkbox, list[ft.Control]]:
+    """Constrói o checkbox 'Usar config padrão' e o seletor condicional de arquivo YAML.
+
+    Quando o checkbox está marcado, o seletor fica oculto e o pipeline utiliza
+    'resources/colmap_config.yaml'. Ao desmarcar, exibe o card para escolher um YAML
+    customizado.
+
+    Args:
+        page: Instância ativa da página Flet.
+        selected_paths: Dicionário compartilhado que armazena os caminhos selecionados.
+        config_path_key: Chave usada para salvar o Path do YAML em selected_paths.
+
+    Returns:
+        Tupla contendo o controle ft.Checkbox e a lista de controles visuais associados.
+    """
     placeholder = "Nenhum arquivo YAML selecionado"
     yaml_spec = PickerSpec(
         title="Arquivo de Configuração (.yaml)",
@@ -76,7 +90,15 @@ def _build_yaml_config_controls(
 def create_mono_reconstruction_page(
     page: ft.Page, selected_paths: dict[str, Any]
 ) -> ft.Container:
-    """Constrói a página de reconstrução 3D monocular (Structure from Motion)."""
+    """Constrói a página de reconstrução 3D monocular (Structure from Motion).
+
+    Args:
+        page: Instância ativa da página Flet.
+        selected_paths: Dicionário compartilhado de caminhos selecionados.
+
+    Returns:
+        Container Flet configurado com o formulário da reconstrução monocular.
+    """
     chk_default_config, config_controls = _build_yaml_config_controls(
         page=page,
         selected_paths=selected_paths,
@@ -115,7 +137,18 @@ def create_mono_reconstruction_page(
 def create_stereo_reconstruction_page(
     page: ft.Page, selected_paths: dict[str, Any]
 ) -> ft.Container:
-    """Constrói a página de reconstrução 3D estéreo com configuração de baseline."""
+    """Constrói a página de reconstrução 3D estéreo com seleção automática por pasta raiz.
+
+    O usuário seleciona apenas a pasta raiz contendo 2 subpastas (uma para cada câmera
+    do par estéreo) e informa a distância física (baseline) entre as lentes em metros.
+
+    Args:
+        page: Instância ativa da página Flet.
+        selected_paths: Dicionário compartilhado de caminhos selecionados.
+
+    Returns:
+        Container Flet configurado com o formulário da reconstrução estéreo.
+    """
     tf_baseline = ft.TextField(
         label="Baseline (Distância entre Câmeras em Metros)",
         value="0.10",
@@ -139,14 +172,9 @@ def create_stereo_reconstruction_page(
         project_default="meu_projeto_stereo_3d",
         pickers=[
             PickerSpec(
-                title="Câmera Esquerda",
+                title="Pasta Raiz do Par Estéreo (2 subpastas)",
                 icon=ft.Icons.PHOTO_LIBRARY_ROUNDED,
-                path_key="stereo_rec_left",
-            ),
-            PickerSpec(
-                title="Câmera Direita",
-                icon=ft.Icons.PHOTO_LIBRARY_ROUNDED,
-                path_key="stereo_rec_right",
+                path_key="stereo_rec_root",
             ),
             PickerSpec(
                 title="Pasta de Destino",
