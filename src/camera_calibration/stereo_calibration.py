@@ -1,86 +1,209 @@
+import json
+import logging
+import threading
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
 
-from src.camera_calibration.calibrations_utils import run_extract_chessboard
+from src.camera_calibration.mono_calibration import format_colmap_opencv_params
+from src.camera_calibration.utils.chessboard_extractor import extract_chessboard_corners
+from src.utils.cleanup import safe_cleanup_session
+from src.utils.execution_timer import track_execution
+from src.utils.progress import ProgressInfo
+
+logger = logging.getLogger(__name__)
+
+
+def _rotation_matrix_to_quaternion(rot: np.ndarray) -> list[float]:
+    """Converte matriz de rotação 3x3 para quatérnio [qw, qx, qy, qz] (padrão COLMAP)."""
+    trace = float(np.trace(rot))
+    if trace > 0.0:
+        s = 0.5 / np.sqrt(trace + 1.0)
+        qw = 0.25 / s
+        qx = (rot[2, 1] - rot[1, 2]) * s
+        qy = (rot[0, 2] - rot[2, 0]) * s
+        qz = (rot[1, 0] - rot[0, 1]) * s
+    elif rot[0, 0] > rot[1, 1] and rot[0, 0] > rot[2, 2]:
+        s = 2.0 * np.sqrt(1.0 + rot[0, 0] - rot[1, 1] - rot[2, 2])
+        qw = (rot[2, 1] - rot[1, 2]) / s
+        qx = 0.25 * s
+        qy = (rot[0, 1] + rot[1, 0]) / s
+        qz = (rot[0, 2] + rot[2, 0]) / s
+    elif rot[1, 1] > rot[2, 2]:
+        s = 2.0 * np.sqrt(1.0 + rot[1, 1] - rot[0, 0] - rot[2, 2])
+        qw = (rot[0, 2] - rot[2, 0]) / s
+        qx = (rot[0, 1] + rot[1, 0]) / s
+        qy = 0.25 * s
+        qz = (rot[1, 2] + rot[2, 1]) / s
+    else:
+        s = 2.0 * np.sqrt(1.0 + rot[2, 2] - rot[0, 0] - rot[1, 1])
+        qw = (rot[1, 0] - rot[0, 1]) / s
+        qx = (rot[0, 2] + rot[2, 0]) / s
+        qy = (rot[1, 2] + rot[2, 1]) / s
+        qz = 0.25 * s
+    quat = np.array([qw, qx, qy, qz], dtype=np.float64)
+    quat /= np.linalg.norm(quat)
+    return [float(v) for v in quat]
 
 
 def run_stereo_calibration(
-    input_dir_a: Path,
-    input_dir_b: Path,
-    output_dir: Path,
+    left_dir: Path,
+    right_dir: Path,
+    output_project_dir: Path,
     board_dimensions: tuple[int, int],
     square_size_mm: float,
-    project_name: str,
-    progress_callback_a: Callable[[float], None] | None = None,
-    progress_callback_b: Callable[[float], None] | None = None,
-) -> bool:
-    """
-    Calcula a relação espacial geométrica (Matriz de Rotação e Vetor de Translação)
-    entre duas câmeras fixas usando imagens pareadas e sincronizadas.
-    """
-    print(f"\n[STEREO] Analyzing camera pair for: {project_name}")
+    progress_callback: Callable[[ProgressInfo], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Executa calibração estéreo (Esquerda e Direita) e exporta intrínsecos, extrínsecos e rig_config.json."""
+    with track_execution(
+        logger, f"Calibração Estéreo ({output_project_dir.name})"
+    ) as stats:
+        try:
 
-    # 1. Extração de pontos de controle (quinas) de forma independente para cada câmera
-    print("[STEREO] Extracting corners for Camera A...")
-    obj_A, img_A, res_A = run_extract_chessboard(input_dir_a, board_dimensions, square_size_mm, progress_callback_a)
+            def _scaled_progress(phase: int) -> Callable[[ProgressInfo], None] | None:
+                if progress_callback is None:
+                    return None
 
-    print("[STEREO] Extracting corners for Camera B...")
-    obj_B, img_B, res_B = run_extract_chessboard(input_dir_b, board_dimensions, square_size_mm, progress_callback_b)
+                def _cb(info: ProgressInfo) -> None:
+                    combined_total = info.total * 2
+                    combined_current = (phase * info.total) + info.current
+                    progress_callback(
+                        ProgressInfo(
+                            current=combined_current,
+                            total=combined_total,
+                            current_item=info.current_item,
+                            elapsed_seconds=info.elapsed_seconds,
+                            eta_seconds=info.eta_seconds,
+                        )
+                    )
 
-    # Garante que ambas as câmeras capturaram os alvos perfeitamente pareados
-    if (
-        not obj_A
-        or not obj_B
-        or not img_A
-        or not img_B
-        or res_A is None
-        or res_B is None
-        or len(img_A) != len(img_B)
-    ):
-        print("\n[ERROR] Inconsistency in detected image pairs.")
-        return False
+                return _cb
 
-    # 2. Estima os intrínsecos de cada câmera separadamente (Bootstrapping)
-    _, mtxA, distA, _, _ = cv2.calibrateCamera(obj_A, img_A, res_A.shape[::-1], None, None)
-    _, mtxB, distB, _, _ = cv2.calibrateCamera(obj_B, img_B, res_B.shape[::-1], None, None)
+            ext_left = extract_chessboard_corners(
+                images_dir=left_dir,
+                board_dimensions=board_dimensions,
+                square_size_mm=square_size_mm,
+                progress_callback=_scaled_progress(0),
+                cancel_event=cancel_event,
+                label_prefix="[Esq] ",
+            )
+            ext_right = extract_chessboard_corners(
+                images_dir=right_dir,
+                board_dimensions=board_dimensions,
+                square_size_mm=square_size_mm,
+                progress_callback=_scaled_progress(1),
+                cancel_event=cancel_event,
+                label_prefix="[Dir] ",
+            )
 
-    # Fixa os intrínsecos (CALIB_FIX_INTRINSIC) para forçar o algoritmo a descobrir apenas a posição relativa
-    flags = cv2.CALIB_FIX_INTRINSIC
-    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 100, 1e-5)
+            paired_count = min(len(ext_left.object_points), len(ext_right.object_points))
+            if (
+                len(ext_left.object_points) != len(ext_right.object_points)
+                or paired_count < 3
+            ):
+                raise RuntimeError(
+                    f"Pares estéreo inconsistentes: Esquerda detectou {len(ext_left.object_points)}/{ext_left.total_images} "
+                    f"e Direita detectou {len(ext_right.object_points)}/{ext_right.total_images}."
+                )
 
-    # 3. Resolve a geometria epipolar para encontrar a Rotação (R) e Translação (T)
-    ret, _, _, _, _, R, T, _, _ = cv2.stereoCalibrate(
-        obj_A, img_A, img_B, mtxA, distA, mtxB, distB, res_A.shape[::-1],
-        criteria=criteria, flags=flags
-    )
+            if ext_left.image_size != ext_right.image_size:
+                raise RuntimeError(
+                    f"Resolução divergente entre Esquerda {ext_left.image_size} e Direita {ext_right.image_size}."
+                )
 
-    if ret:
-        stereo_project_folder = output_dir / "stereo" / project_name
-        stereo_project_folder.mkdir(parents=True, exist_ok=True)
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("CANCELLED_BY_USER")
 
-        def format_colmap(m: np.ndarray, d: np.ndarray) -> str:
-            return f"{m[0, 0]:.12f},{m[1, 1]:.12f},{m[0, 2]:.12f},{m[1, 2]:.12f},{d.ravel()[0]:.12f},{d.ravel()[1]:.12f},{d.ravel()[2]:.12f},{d.ravel()[3]:.12f}"
+            logger.info("Calculando intrínsecos individuais e geometria epipolar estéreo...")
+            _, mtx_l, dist_l, _, _ = cv2.calibrateCamera(
+                ext_left.object_points,
+                ext_left.image_points,
+                ext_left.image_size,
+                None,
+                None,
+            )
+            _, mtx_r, dist_r, _, _ = cv2.calibrateCamera(
+                ext_right.object_points,
+                ext_right.image_points,
+                ext_right.image_size,
+                None,
+                None,
+            )
 
-        # Salva os arquivos de configuração individuais para posterior uso no pipeline do COLMAP
-        (stereo_project_folder / f"{project_name}_A.txt").write_text(format_colmap(mtxA, distA))
-        (stereo_project_folder / f"{project_name}_B.txt").write_text(format_colmap(mtxB, distB))
+            criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 100, 1e-5)
+            rms_stereo, _, _, _, _, rot_mat, t_vec, _, _ = cv2.stereoCalibrate(
+                ext_left.object_points,
+                ext_left.image_points,
+                ext_right.image_points,
+                mtx_l,
+                dist_l,
+                mtx_r,
+                dist_r,
+                ext_left.image_size,
+                criteria=criteria,
+                flags=cv2.CALIB_FIX_INTRINSIC,
+            )
 
-        # 4. Cálculo da Baseline Métrica (Magnitude exata do vetor de translação 3D)
-        baseline = np.linalg.norm(T)
+            output_project_dir.mkdir(parents=True, exist_ok=True)
+            proj_name = output_project_dir.name
 
-        # Persistência da relação extrínseca completa no disco
-        extrinsics_content = (
-            f"BASELINE_MM: {baseline:.12f}\n"
-            f"T_VEC (X, Y, Z): {T.ravel().tolist()}\n"
-            f"R_MAT:\n{np.array2string(R, precision=12, separator=',')}"
-        )
-        (stereo_project_folder / f"{project_name}_RELATION.txt").write_text(extrinsics_content)
+            params_left = format_colmap_opencv_params(mtx_l, dist_l)
+            params_right = format_colmap_opencv_params(mtx_r, dist_r)
+            (output_project_dir / f"{proj_name}_ESQUERDA.txt").write_text(
+                params_left + "\n", encoding="utf-8"
+            )
+            (output_project_dir / f"{proj_name}_DIREITA.txt").write_text(
+                params_right + "\n", encoding="utf-8"
+            )
 
-        print(f"\n[SUCCESS] STEREO project saved in: {stereo_project_folder}")
-        print(f"Distance between cameras (Baseline): {baseline:.4f} mm")
-        return True
+            baseline_mm = float(np.linalg.norm(t_vec))
+            baseline_m = baseline_mm / 1000.0
+            t_meters = [float(v) / 1000.0 for v in t_vec.ravel()]
+            q_colmap = _rotation_matrix_to_quaternion(rot_mat)
 
-    return False
+            extrinsics_content = (
+                f"RMS_STEREO_PX: {rms_stereo:.6f}\n"
+                f"BASELINE_MM: {baseline_mm:.12f}\n"
+                f"BASELINE_METERS: {baseline_m:.12f}\n"
+                f"T_VEC_MM (X, Y, Z): {t_vec.ravel().tolist()}\n"
+                f"R_MAT:\n{np.array2string(rot_mat, precision=12, separator=',')}\n"
+            )
+            (output_project_dir / f"{proj_name}_RELATION.txt").write_text(
+                extrinsics_content, encoding="utf-8"
+            )
+
+            rig_data = [
+                {
+                    "cameras": [
+                        {"image_prefix": "direita/", "ref_sensor": True},
+                        {
+                            "image_prefix": "esquerda/",
+                            "cam_from_rig_translation": t_meters,
+                            "cam_from_rig_rotation": q_colmap,
+                        },
+                    ]
+                }
+            ]
+            (output_project_dir / "rig_config.json").write_text(
+                json.dumps(rig_data, indent=4), encoding="utf-8"
+            )
+
+            logger.info(
+                f"Calibração Estéreo concluída (Baseline: {baseline_mm:.2f} mm / {baseline_m:.5f} m, RMS: {rms_stereo:.4f} px)."
+            )
+            return {
+                "success": True,
+                "output_dir": str(output_project_dir),
+                "baseline_mm": baseline_mm,
+                "baseline_meters": baseline_m,
+                "rms_error": float(rms_stereo),
+                "paired_images": paired_count,
+                "elapsed_seconds": stats.elapsed_seconds,
+            }
+        except InterruptedError:
+            safe_cleanup_session(output_project_dir, input_dir=left_dir)
+            raise

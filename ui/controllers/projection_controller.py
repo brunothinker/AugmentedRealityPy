@@ -1,83 +1,87 @@
-from collections.abc import Callable
-from pathlib import Path
+import threading
+from typing import Any
 
-from src.projection.projection import render_synthetic_views
-from src.projection.projecton_utils import organize_output_by_camera
-from ui.controllers.base_controller import BaseController
+from src.projection.synthetic_view_renderer import render_synthetic_views
+from src.projection.utils.colmap_binary_reader import (
+    resolve_reconstruction_mesh,
+    resolve_sparse_model_dir,
+)
+from ui.components.execution_dialog import ExecutionDialog
+from ui.controllers.base_controller import BaseController, JobContext
 
 
 class ProjectionController(BaseController):
-    """Controller responsável pela renderização de projeções e vistas sintéticas 3D."""
+    """Controller responsável pela renderização off-screen de vistas sintéticas 3D."""
 
-    def __init__(self) -> None:
-        super().__init__(default_subfolder="projection")
+    dialog_title = "Projeção de Vistas Sintéticas"
+    running_msg = "Renderizando vistas sintéticas..."
+    success_msg = "✅ Projeções geradas e organizadas com sucesso!"
+    fail_msg = "❌ Falha no processo de projeção."
 
-    def render_projection(
-        self,
-        selected_paths: dict[str, Path],
-        output_folder_name: str,
-        show_toast_callback: Callable[[str, bool], None],
-        set_ui_state_callback: Callable[[bool, str], None],
-    ) -> None:
-        colmap_dir = self.validate_path_exists(
-            selected_paths.get("colmap_dir"),
-            "Selecione um diretório COLMAP válido (com cameras.bin e images.bin)!",
-            show_toast_callback,
+    def validate_and_prepare(
+        self, ctx: JobContext, params: str
+    ) -> dict[str, Any] | None:
+        """Valida o nome do projeto, os binários esparsos, a malha 3D e a pasta de saída.
+
+        Args:
+            ctx: Contexto da interface com os caminhos selecionados.
+            params: Nome da pasta de saída informada pelo usuário.
+
+        Returns:
+            Plano de execução com reconstruction_dir e out_dir, ou None se inválido.
+        """
+        folder_name = self.validate_project_name(ctx.page, params)
+        if not folder_name:
+            return None
+
+        reconstruction_dir = self.validate_path_exists(
+            ctx.page,
+            ctx.selected_paths.get("reconstruction_dir"),
+            "Selecione a pasta raiz da reconstrução 3D!",
         )
-        if not colmap_dir:
-            return
+        if not reconstruction_dir:
+            return None
 
-        if not (colmap_dir / "cameras.bin").exists() or not (colmap_dir / "images.bin").exists():
-            show_toast_callback(
-                "O diretório COLMAP selecionado não possui 'cameras.bin' e 'images.bin'!",
-                True,
-            )
-            return
-
-        mesh_path = self.validate_path_exists(
-            selected_paths.get("mesh_file"),
-            "Selecione um arquivo de Mesh (.ply/.obj) válido!",
-            show_toast_callback,
-        )
-        if not mesh_path:
-            return
-
-        folder_name_clean = self.validate_project_name(output_folder_name, show_toast_callback)
-        if not folder_name_clean:
-            return
-
-        output_dir = self.resolve_output_dir(selected_paths.get("projection_out"), folder_name_clean)
-        output_dir.mkdir(parents=True, exist_ok=True)
-
-        set_ui_state_callback(True, "Renderizando vistas sintéticas...")
         try:
-            render_synthetic_views(
-                colmap_dir=str(colmap_dir),
-                mesh_path=str(mesh_path),
-                output_dir=str(output_dir),
-            )
-            set_ui_state_callback(True, "Organizando subpastas por câmera...")
-            organize_output_by_camera(str(output_dir))
-            show_toast_callback("✅ Projeções geradas e organizadas com sucesso!", False)
-        except Exception as e:
-            show_toast_callback(f"Erro no processo de projeção: {e}", True)
-        finally:
-            set_ui_state_callback(False, "")
+            resolve_sparse_model_dir(reconstruction_dir)
+            resolve_reconstruction_mesh(reconstruction_dir)
+        except FileNotFoundError as exc:
+            self.show_toast(ctx.page, str(exc), True)
+            return None
 
+        output_dir = self.validate_required_output_dir(
+            ctx.page,
+            ctx.selected_paths.get("projection_out"),
+            folder_name=folder_name,
+        )
+        if not output_dir:
+            return None
 
-_controller = ProjectionController()
+        return {
+            "reconstruction_dir": reconstruction_dir,
+            "out_dir": output_dir,
+        }
 
+    def run_engine(
+        self,
+        plan: dict[str, Any],
+        dialog: ExecutionDialog | None,
+        cancel_event: threading.Event,
+    ) -> dict[str, Any]:
+        """Executa o renderizador sintético em segundo plano.
 
-def handle_render_projection(
-    selected_paths: dict[str, Path],
-    output_folder_name: str,
-    show_toast_callback: Callable[[str, bool], None],
-    set_ui_state_callback: Callable[[bool, str], None],
-) -> None:
-    """Wrapper de compatibilidade para chamadas funcionais das views."""
-    _controller.render_projection(
-        selected_paths=selected_paths,
-        output_folder_name=output_folder_name,
-        show_toast_callback=show_toast_callback,
-        set_ui_state_callback=set_ui_state_callback,
-    )
+        Args:
+            plan: Dicionário com reconstruction_dir e out_dir validados.
+            dialog: Diálogo modal de acompanhamento de progresso.
+            cancel_event: Evento de threading para cancelamento.
+
+        Returns:
+            Dicionário com resultados da renderização retornados por render_synthetic_views.
+        """
+        progress_cb = self.make_batch_progress(dialog, cancel_event, "Renderizando")
+        return render_synthetic_views(
+            reconstruction_dir=plan["reconstruction_dir"],
+            output_dir=plan["out_dir"],
+            progress_callback=progress_cb,
+            cancel_event=cancel_event,
+        )

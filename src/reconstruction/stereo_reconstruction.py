@@ -1,218 +1,241 @@
+import json
 import logging
-import time
+import shutil
+import threading
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
-import yaml
-from tqdm import tqdm
-
-from src.reconstruction.reconstruction_utils import (
-    ColmapCommandBuilder,
-    copiar_configs_resources,
-    limpar_arquivos_intermediarios,
-    run_command,
-    setup_logger,
-    setup_rig,
+from src.reconstruction.utils.colmap_cli_builder import ColmapCommandBuilder
+from src.reconstruction.utils.pipeline_runner import (
+    PipelineStep,
+    load_colmap_yaml_config,
+    run_reconstruction_pipeline,
 )
+from src.utils.cleanup import remove_intermediate_stereo_files
 
 logger = logging.getLogger(__name__)
 
 
+def _prepare_stereo_workspace(
+    left_dir: Path, right_dir: Path, merged_images_dir: Path
+) -> None:
+    """Copia os pares esquerda/direita preservando os nomes originais dos arquivos."""
+    out_left = merged_images_dir / "esquerda"
+    out_right = merged_images_dir / "direita"
+    out_left.mkdir(parents=True, exist_ok=True)
+    out_right.mkdir(parents=True, exist_ok=True)
+
+    left_files = sorted(p for p in left_dir.iterdir() if p.is_file())
+    right_files = sorted(p for p in right_dir.iterdir() if p.is_file())
+    if not left_files or len(left_files) != len(right_files):
+        raise ValueError(
+            f"As pastas esquerda ({len(left_files)}) e direita ({len(right_files)}) devem ter a mesma quantidade não-nula de imagens."
+        )
+
+    for src_l, src_r in zip(left_files, right_files, strict=True):
+        shutil.copy2(src_l, out_left / src_l.name)
+        shutil.copy2(src_r, out_right / src_r.name)
+
+
+def _generate_stereo_rig_json(output_project_dir: Path, baseline_meters: float) -> Path:
+    """Gera o rig_config.json na raiz do projeto (direita como sensor de referência)."""
+    output_project_dir.mkdir(parents=True, exist_ok=True)
+    rig_file = output_project_dir / "rig_config.json"
+
+    rig_data = [
+        {
+            "cameras": [
+                {
+                    "image_prefix": "direita/",
+                    "ref_sensor": True,
+                },
+                {
+                    "image_prefix": "esquerda/",
+                    "cam_from_rig_translation": [float(baseline_meters), 0.0, 0.0],
+                    "cam_from_rig_rotation": [1.0, 0.0, 0.0, 0.0],
+                },
+            ]
+        }
+    ]
+    rig_file.write_text(json.dumps(rig_data, indent=4), encoding="utf-8")
+    return rig_file
+
+
 def run_stereo_reconstruction(
-    pasta_frames: Path,
-    pasta_projeto_saida: Path,
-    baseline_metros: float,
+    left_dir: Path,
+    right_dir: Path,
+    output_project_dir: Path,
+    baseline_meters: float | None = None,
+    config_path: Path | None = None,
+    rig_config_path: Path | None = None,
+    colmap_executable: str = "colmap",
     progress_callback: Callable[[float | None, str], None] | None = None,
-) -> bool:
-    """Pipeline COLMAP Estéreo utilizando parâmetros do colmap_config.yaml."""
-    pasta_projeto_saida.mkdir(parents=True, exist_ok=True)
-    arquivo_log = setup_logger(pasta_projeto_saida)
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Executa o pipeline completo de reconstrução 3D estéreo com ajuste de rig via COLMAP."""
+    if not left_dir.is_dir() or not right_dir.is_dir():
+        raise FileNotFoundError(
+            "Diretórios esquerdo e direito são obrigatórios para reconstrução estéreo."
+        )
 
-    # Copia o colmap_config.yaml para a pasta do projeto e obtém o caminho de destino
-    caminho_yaml_copiado = copiar_configs_resources(pasta_projeto_saida)
+    output_project_dir.mkdir(parents=True, exist_ok=True)
+    cfg = load_colmap_yaml_config(output_project_dir, config_path=config_path)
 
-    # Carrega os parâmetros do YAML registrado
-    config_yaml = {}
-    if caminho_yaml_copiado and caminho_yaml_copiado.exists():
-        with open(caminho_yaml_copiado, encoding="utf-8") as f:
-            config_yaml = yaml.safe_load(f) or {}
+    merged_images_dir = output_project_dir / "images"
+    _prepare_stereo_workspace(left_dir, right_dir, merged_images_dir)
 
-    # Definição dos caminhos
-    db_path = pasta_projeto_saida / "database.db"
-    pasta_esparsa = pasta_projeto_saida / "sparse"
-    pasta_esparsa_rigged_init = pasta_esparsa / "0_rigged"
-    pasta_esparsa_rig_final = pasta_esparsa / "rig"
-    pasta_densa = pasta_projeto_saida / "dense"
-    arquivo_rig = pasta_projeto_saida / "rig_config.json"
+    db_path = output_project_dir / "database.db"
+    sparse_dir = output_project_dir / "sparse"
+    sparse_rigged_init = sparse_dir / "0_rigged"
+    sparse_rig_final = sparse_dir / "rig"
+    dense_dir = output_project_dir / "dense"
 
-    pasta_esparsa.mkdir(exist_ok=True)
-    pasta_esparsa_rigged_init.mkdir(exist_ok=True)
-    pasta_esparsa_rig_final.mkdir(exist_ok=True)
-    pasta_densa.mkdir(exist_ok=True)
+    sparse_dir.mkdir(exist_ok=True)
+    sparse_rigged_init.mkdir(exist_ok=True)
+    sparse_rig_final.mkdir(exist_ok=True)
+    dense_dir.mkdir(exist_ok=True)
 
-    constructor = ColmapCommandBuilder()
+    cli = ColmapCommandBuilder(colmap_executable=colmap_executable)
 
-    # Gera o arquivo JSON do rig
-    setup_rig(arquivo_rig, baseline_metros)
+    def _verify_sparse() -> None:
+        if not (sparse_dir / "0").exists():
+            raise RuntimeError("Falha no Mapper: Câmeras não conectaram.")
 
-    # --- DEFINIÇÃO DAS ETAPAS UNIFICANDO YAML + SOBREPOSIÇÕES ESTÉREO ---
-    etapas = [
-        # Etapa 1: Feature Extractor (sobrescreve flags específicas do rig)
-        (
-            constructor.build(
+    def _verify_rig_final() -> None:
+        if not (sparse_rig_final / "cameras.bin").exists():
+            raise RuntimeError("Falha na otimização do Rig: Modelo final não gerado.")
+
+    steps: list[PipelineStep] = [
+        PipelineStep(
+            "Extração de Features (Estéreo)",
+            cli.build(
                 "feature_extractor",
                 {
-                    **config_yaml.get("feature_extractor", {}),
+                    **cfg.get("feature_extractor", {}),
                     "database_path": db_path,
-                    "image_path": pasta_frames,
+                    "image_path": merged_images_dir,
                     "ImageReader.single_camera_per_folder": True,
                     "ImageReader.camera_model": "OPENCV",
                 },
             ),
-            "Extração de Features (Estéreo)",
         ),
-        # Etapa 2: Matcher
-        (
-            constructor.build(
-                "sequential_matcher",
-                {
-                    **config_yaml.get("sequential_matcher", {}),
-                    "database_path": db_path,
-                },
-            ),
+        PipelineStep(
             "Matcher Sequencial",
+            cli.build(
+                "sequential_matcher",
+                {**cfg.get("sequential_matcher", {}), "database_path": db_path},
+            ),
         ),
-        # Etapa 3: Mapper
-        (
-            constructor.build(
+        PipelineStep(
+            "Reconstrução Esparsa (Inicial)",
+            cli.build(
                 "mapper",
                 {
-                    **config_yaml.get("mapper", {}),
+                    **cfg.get("mapper", {}),
                     "database_path": db_path,
-                    "image_path": pasta_frames,
-                    "output_path": pasta_esparsa,
+                    "image_path": merged_images_dir,
+                    "output_path": sparse_dir,
                 },
             ),
-            "Reconstrução Esparsa (Inicial)",
-        ),
-        # Etapa 4a: Rig Configurator
-        (
-            constructor.build(
-                "rig_configurator",
-                {
-                    "database_path": db_path,
-                    "input_path": pasta_esparsa / "0",
-                    "rig_config_path": arquivo_rig,
-                    "output_path": pasta_esparsa_rigged_init,
-                },
-            ),
-            "Configuração do Rig",
-        ),
-        # Etapa 4b: Bundle Adjuster
-        (
-            constructor.build(
-                "bundle_adjuster",
-                {
-                    "input_path": pasta_esparsa_rigged_init,
-                    "output_path": pasta_esparsa_rig_final,
-                    "BundleAdjustment.refine_rig_from_world": False,
-                    "BundleAdjustment.refine_sensor_from_rig": False,
-                },
-            ),
-            "Ajuste de Bundle (Escala Real)",
-        ),
-        # Etapa 5: Undistorter
-        (
-            constructor.build(
-                "image_undistorter",
-                {
-                    **config_yaml.get("image_undistorter", {}),
-                    "image_path": pasta_frames,
-                    "input_path": pasta_esparsa_rig_final,
-                    "output_path": pasta_densa,
-                    "output_type": "COLMAP",
-                },
-            ),
-            "Retificação de Imagens",
-        ),
-        # Etapa 6: Patch Match
-        (
-            constructor.build(
-                "patch_match_stereo",
-                {
-                    **config_yaml.get("patch_match_stereo", {}),
-                    "workspace_path": pasta_densa,
-                },
-            ),
-            "Estéreo Patch Match",
-        ),
-        # Etapa 7: Fusion
-        (
-            constructor.build(
-                "stereo_fusion",
-                {
-                    **config_yaml.get("stereo_fusion", {}),
-                    "workspace_path": pasta_densa,
-                    "output_path": pasta_densa / "modelo_fusionado.ply",
-                },
-            ),
-            "Fusão (Point Cloud)",
-        ),
-        # Etapa 8: Poisson Mesher
-        (
-            constructor.build(
-                "poisson_mesher",
-                {
-                    **config_yaml.get("poisson_mesher", {}),
-                    "input_path": pasta_densa / "modelo_fusionado.ply",
-                    "output_path": pasta_densa / "malha_final.ply",
-                },
-            ),
-            "Geração de Malha (Poisson)",
+            post_check=_verify_sparse,
         ),
     ]
 
-    etapas = etapas[8:]  # Travando etapa de teste
+    effective_rig_path: Path | None = None
+    if rig_config_path is not None and Path(rig_config_path).is_file():
+        effective_rig_path = Path(rig_config_path)
+    elif baseline_meters is not None and baseline_meters > 0:
+        effective_rig_path = _generate_stereo_rig_json(
+            output_project_dir, baseline_meters
+        )
 
-    print(f"\n[RECONSTRUÇÃO ESTÉREO] Iniciando pipeline para: {pasta_projeto_saida.name}")
-    print(f"[INFO] Baseline: {baseline_metros}m")
-    print(f"[LOG] Acompanhe os detalhes técnicos em: {arquivo_log.name}\n")
+    active_sparse = sparse_dir / "0"
+    if effective_rig_path is not None:
+        steps.extend(
+            [
+                PipelineStep(
+                    "Configuração do Rig",
+                    cli.build(
+                        "rig_configurator",
+                        {
+                            "database_path": db_path,
+                            "input_path": sparse_dir / "0",
+                            "rig_config_path": effective_rig_path,
+                            "output_path": sparse_rigged_init,
+                        },
+                    ),
+                ),
+                PipelineStep(
+                    "Ajuste de Bundle (Escala Real)",
+                    cli.build(
+                        "bundle_adjuster",
+                        {
+                            **cfg.get("bundle_adjuster", {}),
+                            "input_path": sparse_rigged_init,
+                            "output_path": sparse_rig_final,
+                            "BundleAdjustment.refine_rig_from_world": False,
+                            "BundleAdjustment.refine_sensor_from_rig": False,
+                        },
+                    ),
+                    post_check=_verify_rig_final,
+                ),
+            ]
+        )
+        active_sparse = sparse_rig_final
 
-    total_etapas = len(etapas)
-    try:
-        with tqdm(total=len(etapas), desc="Progresso Estéreo", unit="etapa", ncols=80) as barra:
-            for indice, (comando, descricao) in enumerate(etapas, 1):
-                barra.set_postfix_str(descricao)
-                logger.info(f"--- EXECUTANDO: {comando} ---")
+    steps.extend(
+        [
+            PipelineStep(
+                "Retificação de Imagens",
+                cli.build(
+                    "image_undistorter",
+                    {
+                        **cfg.get("image_undistorter", {}),
+                        "image_path": merged_images_dir,
+                        "input_path": active_sparse,
+                        "output_path": dense_dir,
+                        "output_type": "COLMAP",
+                    },
+                ),
+            ),
+            PipelineStep(
+                "Estéreo Patch Match",
+                cli.build(
+                    "patch_match_stereo",
+                    {**cfg.get("patch_match_stereo", {}), "workspace_path": dense_dir},
+                ),
+            ),
+            PipelineStep(
+                "Fusão (Point Cloud)",
+                cli.build(
+                    "stereo_fusion",
+                    {
+                        **cfg.get("stereo_fusion", {}),
+                        "workspace_path": dense_dir,
+                        "output_path": dense_dir / "modelo_fusionado.ply",
+                    },
+                ),
+            ),
+            PipelineStep(
+                "Geração de Malha (Poisson)",
+                cli.build(
+                    "poisson_mesher",
+                    {
+                        **cfg.get("poisson_mesher", {}),
+                        "input_path": dense_dir / "modelo_fusionado.ply",
+                        "output_path": dense_dir / "malha_final.ply",
+                    },
+                ),
+            ),
+        ]
+    )
 
-                if progress_callback:
-                    progresso_calculado = (indice - 1) / total_etapas
-                    progress_callback(progresso_calculado, f"Etapa {indice}/{total_etapas}: {descricao}")
-
-                inicio_etapa = time.time()
-                run_command(comando, progress_callback, f"Etapa {indice}/{total_etapas}: {descricao}")
-                tempo_decorrido = time.time() - inicio_etapa
-
-                tqdm.write(f"[TIMER] '{descricao}' concluída em {tempo_decorrido:.2f} segundos.")
-                logger.info(f"--- TEMPO '{descricao}': {tempo_decorrido:.2f}s ---")
-
-                if "Reconstrução Esparsa" in descricao and not (pasta_esparsa / "0").exists():
-                    raise RuntimeError("Falha no Mapper: Câmeras não conectaram.")
-
-                if "Ajuste de Bundle" in descricao and not (pasta_esparsa_rig_final / "cameras.bin").exists():
-                    raise RuntimeError("Falha na otimização do Rig: Modelo final não gerado.")
-
-                barra.update(1)
-
-        limpar_arquivos_intermediarios(pasta_projeto_saida)
-
-        if progress_callback:
-            progress_callback(1.0, "Reconstrução Estéreo concluída!")
-        print("\n[SUCESSO] Reconstrução Estéreo finalizada na escala real!")
-        return True
-
-    except Exception as erro:
-        print(f"\n[ERRO FATAL] O pipeline estéreo falhou: {erro}")
-        print(f"[INFO] Verifique o arquivo {arquivo_log.name} para mais detalhes.")
-        logger.error(f"Erro fatal no pipeline estéreo: {erro}")
-        return False
+    return run_reconstruction_pipeline(
+        pipeline_name=f"Reconstrução Estéreo ({output_project_dir.name})",
+        steps=steps,
+        project_dir=output_project_dir,
+        progress_callback=progress_callback,
+        cancel_event=cancel_event,
+        cleanup_fn=remove_intermediate_stereo_files,
+    )

@@ -1,86 +1,103 @@
 import threading
-from collections.abc import Callable
-from pathlib import Path
+from dataclasses import dataclass
+from typing import Any
 
-from src.acquisition.extract_frames import run_extract_frames
-from ui.controllers.base_controller import BaseController
+from src.acquisition.video_frame_extractor import extract_frames_from_video
+from ui.components.execution_dialog import ExecutionDialog
+from ui.controllers.base_controller import BaseController, JobContext
+
+
+@dataclass(frozen=True)
+class AcquisitionParams:
+    """Parâmetros coletados na tela de extração de frames.
+
+    Attributes:
+        project_name: Nome da subpasta de saída do projeto.
+        fps_str: Taxa de frames por segundo informada como texto.
+    """
+
+    project_name: str
+    fps_str: str
 
 
 class AcquisitionController(BaseController):
     """Controller responsável pela etapa de aquisição e extração de frames de vídeo."""
 
-    def __init__(self) -> None:
-        super().__init__(default_subfolder="")
+    dialog_title = "Decomposição Temporal de Vídeo"
+    running_msg = "Extraindo frames..."
+    success_msg = "✅ Extração concluída com sucesso!"
+    fail_msg = "❌ Falha na extração dos frames."
+    cancel_msg = "⚠️ Processamento cancelado. Arquivos parciais removidos."
 
-    def extract_frames(
-        self,
-        selected_paths: dict[str, Path],
-        project_name: str,
-        fps_str: str,
-        show_toast_callback: Callable[[str, bool], None],
-        update_progress_callback: Callable[[float], None],
-        set_ui_state_callback: Callable[[bool, str], None],
-        cancel_event: threading.Event | None = None,
-    ) -> None:
+    def validate_and_prepare(
+        self, ctx: JobContext, params: AcquisitionParams
+    ) -> dict[str, Any] | None:
+        """Valida FPS, vídeo de origem, nome do projeto e pasta de destino.
+
+        Args:
+            ctx: Contexto da interface contendo os caminhos selecionados.
+            params: Parâmetros preenchidos pelo usuário no formulário.
+
+        Returns:
+            Plano de execução com video_path, out_dir e fps, ou None se inválido.
+        """
         try:
-            fps = int(fps_str)
+            fps = int(params.fps_str)
             if fps <= 0:
                 raise ValueError
         except ValueError:
-            show_toast_callback("O FPS deve ser um número inteiro positivo!", True)
-            return
+            self.show_toast(
+                ctx.page, "O FPS deve ser um número inteiro positivo!", True
+            )
+            return None
 
         video_path = self.validate_path_exists(
-            selected_paths.get("video"),
+            ctx.page,
+            ctx.selected_paths.get("video"),
             "Selecione um arquivo de vídeo válido!",
-            show_toast_callback,
         )
         if not video_path:
-            return
+            return None
 
-        proj_name_clean = self.validate_project_name(project_name, show_toast_callback)
-        if not proj_name_clean:
-            return
+        proj_name = self.validate_project_name(ctx.page, params.project_name)
+        if not proj_name:
+            return None
 
-        out_dir = self.resolve_output_dir(selected_paths.get("output_dir"), proj_name_clean)
-        checked_progress = self.make_checked_progress(update_progress_callback, cancel_event)
-
-        self._execute_task(
-            task_fn=lambda: run_extract_frames(
-                video_path=video_path,
-                output_dir=out_dir,
-                desired_fps=fps,
-                progress_callback=checked_progress,
-            ),
-            out_dir=out_dir,
-            running_msg="Extraindo frames...",
-            success_msg="✅ Extração concluída com sucesso!",
-            fail_msg="❌ Falha na extração dos frames.",
-            cancel_msg="⚠️ Processamento cancelado. Arquivos parciais removidos.",
-            show_toast=show_toast_callback,
-            set_ui_state=set_ui_state_callback,
+        out_dir = self.validate_required_output_dir(
+            ctx.page,
+            ctx.selected_paths.get("output_dir"),
+            folder_name=proj_name,
         )
+        if not out_dir:
+            return None
 
+        return {
+            "video_path": video_path,
+            "out_dir": out_dir,
+            "fps": fps,
+        }
 
-_controller = AcquisitionController()
+    def run_engine(
+        self,
+        plan: dict[str, Any],
+        dialog: ExecutionDialog | None,
+        cancel_event: threading.Event,
+    ) -> dict[str, Any]:
+        """Aciona o extrator de frames em segundo plano.
 
+        Args:
+            plan: Dicionário com video_path, out_dir e fps validados.
+            dialog: Diálogo modal de acompanhamento de progresso.
+            cancel_event: Evento de threading para cancelamento.
 
-def handle_extract_frames(
-    selected_paths: dict[str, Path],
-    project_name: str,
-    fps_str: str,
-    show_toast_callback: Callable[[str, bool], None],
-    update_progress_callback: Callable[[float], None],
-    set_ui_state_callback: Callable[[bool, str], None],
-    cancel_event: threading.Event | None = None,
-) -> None:
-    """Wrapper de compatibilidade para chamadas funcionais das views."""
-    _controller.extract_frames(
-        selected_paths=selected_paths,
-        project_name=project_name,
-        fps_str=fps_str,
-        show_toast_callback=show_toast_callback,
-        update_progress_callback=update_progress_callback,
-        set_ui_state_callback=set_ui_state_callback,
-        cancel_event=cancel_event,
-    )
+        Returns:
+            Dicionário com estatísticas da extração retornadas por extract_frames_from_video.
+        """
+        progress_cb = self.make_batch_progress(dialog, cancel_event, "Extraindo")
+        return extract_frames_from_video(
+            video_path=plan["video_path"],
+            output_dir=plan["out_dir"],
+            fps_target=float(plan["fps"]),
+            progress_callback=progress_cb,
+            cancel_event=cancel_event,
+        )

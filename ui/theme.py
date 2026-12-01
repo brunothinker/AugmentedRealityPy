@@ -1,17 +1,17 @@
+"""Constantes globais de cores e dimensões da interface gráfica."""
+
 import flet as ft
 
-# PALETA DE CORES GLOBAL
-COLOR_PRIMARY = ft.colors.BLUE_700
-COLOR_ICON = ft.colors.BLUE_400
-COLOR_TEXT = ft.colors.WHITE
-COLOR_SUBTEXT = ft.colors.WHITE54
-COLOR_SUCCESS = ft.colors.GREEN_700
-COLOR_ERROR = ft.colors.RED_700
-COLOR_BACKGROUND = ft.colors.BLACK54
+COLOR_PRIMARY = ft.Colors.BLUE_700
+COLOR_ICON = ft.Colors.BLUE_400
+COLOR_TEXT = ft.Colors.WHITE
+COLOR_SUBTEXT = ft.Colors.WHITE_54
+COLOR_SUCCESS = ft.Colors.GREEN_700
+COLOR_ERROR = ft.Colors.RED_700
+COLOR_WARNING = ft.Colors.AMBER_600
+COLOR_BACKGROUND = ft.Colors.BLACK_54
 COLOR_CARD_BG = "#1E222D"
 COLOR_CARD_HOVER = "#2A2F3D"
 
-
-# CONSTANTES DE LAYOUT
 FORM_WIDTH = 550
 BUTTON_HEIGHT = 45

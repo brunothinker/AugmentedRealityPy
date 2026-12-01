@@ -1,207 +1,207 @@
 import threading
-from collections.abc import Callable
-from pathlib import Path
+from dataclasses import dataclass
+from typing import Any
 
 from src.camera_calibration.mono_calibration import run_mono_calibration
 from src.camera_calibration.stereo_calibration import run_stereo_calibration
-from ui.controllers.base_controller import BaseController
+from ui.components.execution_dialog import ExecutionDialog
+from ui.controllers.base_controller import BaseController, JobContext
 
 
-class CalibrationController(BaseController):
-    """Controller responsável pelas calibrações monocular e estéreo."""
+@dataclass(frozen=True)
+class MonoCalibrationParams:
+    """Parâmetros coletados na tela de calibração monocular."""
 
-    def __init__(self) -> None:
-        super().__init__(default_subfolder="calibracoes")
+    project_name: str
+    board_cols_str: str
+    board_rows_str: str
+    square_size_mm_str: str
 
-    @staticmethod
-    def _validate_board_params(
-        rows_str: str,
-        cols_str: str,
-        square_size_str: str,
-        show_toast: Callable[[str, bool], None],
-    ) -> tuple[int, int, float] | None:
-        try:
-            rows = int(rows_str)
-            cols = int(cols_str)
-            square_size = float(square_size_str.replace(",", "."))
-            if rows <= 0 or cols <= 0 or square_size <= 0:
-                raise ValueError
-            return rows, cols, square_size
-        except ValueError:
-            show_toast(
-                "Número de cantos e tamanho do quadrado devem ser maiores que zero!",
+
+@dataclass(frozen=True)
+class StereoCalibrationParams:
+    """Parâmetros coletados na tela de calibração estéreo."""
+
+    project_name: str
+    board_cols_str: str
+    board_rows_str: str
+    square_size_mm_str: str
+
+
+def _parse_chessboard_fields(
+    controller: BaseController,
+    ctx: JobContext,
+    cols_str: str,
+    rows_str: str,
+    square_mm_str: str,
+) -> tuple[tuple[int, int], float] | None:
+    try:
+        cols = int(cols_str.strip())
+        rows = int(rows_str.strip())
+        if cols < 2 or rows < 2:
+            raise ValueError
+    except ValueError:
+        controller.show_toast(
+            ctx.page,
+            "Informe dimensões internas válidas do tabuleiro (ex.: 9 x 6).",
+            True,
+        )
+        return None
+
+    try:
+        square_mm = float(square_mm_str.strip().replace(",", "."))
+        if square_mm <= 0:
+            raise ValueError
+    except ValueError:
+        controller.show_toast(
+            ctx.page,
+            "Informe um tamanho positivo para o quadrado do tabuleiro (em mm).",
+            True,
+        )
+        return None
+
+    return (cols, rows), square_mm
+
+
+class MonoCalibrationController(BaseController):
+    """Controller responsável pela calibração intrínseca de câmera única."""
+
+    dialog_title = "Calibração Monocular de Câmera"
+    running_msg = "Detectando quinas do tabuleiro..."
+    success_msg = "✅ Calibração Monocular concluída com sucesso!"
+    fail_msg = "❌ Falha na calibração monocular."
+    cancel_msg = "⚠️ Calibração Monocular cancelada. Pasta de saída removida."
+
+    def validate_and_prepare(
+        self, ctx: JobContext, params: MonoCalibrationParams
+    ) -> dict[str, Any] | None:
+        proj_name = self.validate_project_name(ctx.page, params.project_name)
+        if not proj_name:
+            return None
+
+        images_dir = self.validate_path_exists(
+            ctx.page,
+            ctx.selected_paths.get("mono_cal_images"),
+            "Selecione a pasta com as fotos do tabuleiro de calibração!",
+        )
+        if not images_dir:
+            return None
+
+        parsed = _parse_chessboard_fields(
+            self,
+            ctx,
+            params.board_cols_str,
+            params.board_rows_str,
+            params.square_size_mm_str,
+        )
+        if parsed is None:
+            return None
+
+        out_dir = self.validate_required_output_dir(
+            ctx.page,
+            ctx.selected_paths.get("mono_cal_out"),
+            folder_name=proj_name,
+        )
+        if not out_dir:
+            return None
+
+        board_dims, square_mm = parsed
+        return {
+            "in_dir": images_dir,
+            "out_dir": out_dir,
+            "board_dimensions": board_dims,
+            "square_size_mm": square_mm,
+        }
+
+    def run_engine(
+        self,
+        plan: dict[str, Any],
+        dialog: ExecutionDialog | None,
+        cancel_event: threading.Event,
+    ) -> dict[str, Any]:
+        progress_cb = self.make_batch_progress(dialog, cancel_event, "Processando")
+        return run_mono_calibration(
+            input_dir=plan["in_dir"],
+            output_project_dir=plan["out_dir"],
+            board_dimensions=plan["board_dimensions"],
+            square_size_mm=plan["square_size_mm"],
+            progress_callback=progress_cb,
+            cancel_event=cancel_event,
+        )
+
+
+class StereoCalibrationController(BaseController):
+    """Controller responsável pela calibração estéreo (intrínsecos + extrínsecos)."""
+
+    dialog_title = "Calibração Estéreo de Câmeras"
+    running_msg = "Detectando quinas nos pares estéreo..."
+    success_msg = "✅ Calibração Estéreo concluída com sucesso!"
+    fail_msg = "❌ Falha na calibração estéreo."
+    cancel_msg = "⚠️ Calibração Estéreo cancelada. Pasta de saída removida."
+
+    def validate_and_prepare(
+        self, ctx: JobContext, params: StereoCalibrationParams
+    ) -> dict[str, Any] | None:
+        proj_name = self.validate_project_name(ctx.page, params.project_name)
+        if not proj_name:
+            return None
+
+        left_dir = ctx.selected_paths.get("stereo_cal_left")
+        right_dir = ctx.selected_paths.get("stereo_cal_right")
+        if (
+            not left_dir
+            or not left_dir.exists()
+            or not right_dir
+            or not right_dir.exists()
+        ):
+            self.show_toast(
+                ctx.page,
+                "Selecione ambas as pastas do par estéreo (Esquerda e Direita)!",
                 True,
             )
             return None
 
-    def calibrate_mono(
+        parsed = _parse_chessboard_fields(
+            self,
+            ctx,
+            params.board_cols_str,
+            params.board_rows_str,
+            params.square_size_mm_str,
+        )
+        if parsed is None:
+            return None
+
+        out_dir = self.validate_required_output_dir(
+            ctx.page,
+            ctx.selected_paths.get("stereo_cal_out"),
+            folder_name=proj_name,
+        )
+        if not out_dir:
+            return None
+
+        board_dims, square_mm = parsed
+        return {
+            "in_dir": left_dir,
+            "left_dir": left_dir,
+            "right_dir": right_dir,
+            "out_dir": out_dir,
+            "board_dimensions": board_dims,
+            "square_size_mm": square_mm,
+        }
+
+    def run_engine(
         self,
-        selected_paths: dict[str, Path],
-        project_name_str: str,
-        rows_str: str,
-        cols_str: str,
-        square_size_str: str,
-        show_toast_callback: Callable[[str, bool], None],
-        update_progress_callback: Callable[[float], None],
-        set_ui_state_callback: Callable[[bool, str], None],
-        cancel_event: threading.Event | None = None,
-    ) -> None:
-        proj_name_clean = self.validate_project_name(project_name_str, show_toast_callback)
-        if not proj_name_clean:
-            return
-
-        in_dir = self.validate_path_exists(
-            selected_paths.get("mono_in"),
-            "Selecione uma pasta com os quadros de calibração!",
-            show_toast_callback,
+        plan: dict[str, Any],
+        dialog: ExecutionDialog | None,
+        cancel_event: threading.Event,
+    ) -> dict[str, Any]:
+        progress_cb = self.make_batch_progress(dialog, cancel_event, "Processando")
+        return run_stereo_calibration(
+            left_dir=plan["left_dir"],
+            right_dir=plan["right_dir"],
+            output_project_dir=plan["out_dir"],
+            board_dimensions=plan["board_dimensions"],
+            square_size_mm=plan["square_size_mm"],
+            progress_callback=progress_cb,
+            cancel_event=cancel_event,
         )
-        if not in_dir:
-            return
-
-        board_params = self._validate_board_params(
-            rows_str, cols_str, square_size_str, show_toast_callback
-        )
-        if not board_params:
-            return
-        rows, cols, square_size = board_params
-
-        out_dir = self.resolve_output_dir(selected_paths.get("mono_out"), proj_name_clean)
-        checked_progress = self.make_checked_progress(update_progress_callback, cancel_event)
-
-        self._execute_task(
-            task_fn=lambda: run_mono_calibration(
-                input_dir=in_dir,
-                output_dir=out_dir,
-                board_dimensions=(rows, cols),
-                square_size_mm=square_size,
-                project_name=proj_name_clean,
-                progress_callback=checked_progress,
-            ),
-            out_dir=out_dir,
-            running_msg="Processando calibração monocular...",
-            success_msg="✅ Calibração Monocular realizada com sucesso!",
-            fail_msg="❌ Falha na calibração monocular.",
-            cancel_msg="⚠️ Calibração Monocular cancelada. Arquivos parciais removidos.",
-            show_toast=show_toast_callback,
-            set_ui_state=set_ui_state_callback,
-        )
-
-    def calibrate_stereo(
-        self,
-        selected_paths: dict[str, Path],
-        project_name_str: str,
-        rows_str: str,
-        cols_str: str,
-        square_size_str: str,
-        show_toast_callback: Callable[[str, bool], None],
-        update_progress_callback: Callable[[float], None],
-        set_ui_state_callback: Callable[[bool, str], None],
-        cancel_event: threading.Event | None = None,
-    ) -> None:
-        proj_name_clean = self.validate_project_name(project_name_str, show_toast_callback)
-        if not proj_name_clean:
-            return
-
-        left_dir = self.validate_path_exists(
-            selected_paths.get("stereo_left_in"),
-            "Selecione a pasta de imagens da Câmera Esquerda!",
-            show_toast_callback,
-        )
-        if not left_dir:
-            return
-
-        right_dir = self.validate_path_exists(
-            selected_paths.get("stereo_right_in"),
-            "Selecione a pasta de imagens da Câmera Direita!",
-            show_toast_callback,
-        )
-        if not right_dir:
-            return
-
-        board_params = self._validate_board_params(
-            rows_str, cols_str, square_size_str, show_toast_callback
-        )
-        if not board_params:
-            return
-        rows, cols, square_size = board_params
-
-        out_dir = self.resolve_output_dir(selected_paths.get("stereo_out"), proj_name_clean)
-        checked_progress_a = self.make_checked_progress(
-            update_progress_callback, cancel_event, scale=0.5, offset=0.0
-        )
-        checked_progress_b = self.make_checked_progress(
-            update_progress_callback, cancel_event, scale=0.5, offset=0.5
-        )
-
-        self._execute_task(
-            task_fn=lambda: run_stereo_calibration(
-                input_dir_a=left_dir,
-                input_dir_b=right_dir,
-                output_dir=out_dir,
-                board_dimensions=(rows, cols),
-                square_size_mm=square_size,
-                project_name=proj_name_clean,
-                progress_callback_a=checked_progress_a,
-                progress_callback_b=checked_progress_b,
-            ),
-            out_dir=out_dir,
-            running_msg="Processando calibração estéreo...",
-            success_msg="✅ Calibração Estéreo realizada com sucesso!",
-            fail_msg="❌ Falha na calibração estéreo.",
-            cancel_msg="⚠️ Calibração Estéreo cancelada. Arquivos parciais removidos.",
-            show_toast=show_toast_callback,
-            set_ui_state=set_ui_state_callback,
-        )
-
-
-_controller = CalibrationController()
-
-
-def handle_mono_calibration(
-    selected_paths: dict[str, Path],
-    project_name_str: str,
-    rows_str: str,
-    cols_str: str,
-    square_size_str: str,
-    show_toast_callback: Callable[[str, bool], None],
-    update_progress_callback: Callable[[float], None],
-    set_ui_state_callback: Callable[[bool, str], None],
-    cancel_event: threading.Event | None = None,
-) -> None:
-    """Wrapper de compatibilidade para chamadas funcionais das views."""
-    _controller.calibrate_mono(
-        selected_paths=selected_paths,
-        project_name_str=project_name_str,
-        rows_str=rows_str,
-        cols_str=cols_str,
-        square_size_str=square_size_str,
-        show_toast_callback=show_toast_callback,
-        update_progress_callback=update_progress_callback,
-        set_ui_state_callback=set_ui_state_callback,
-        cancel_event=cancel_event,
-    )
-
-
-def handle_stereo_calibration(
-    selected_paths: dict[str, Path],
-    project_name_str: str,
-    rows_str: str,
-    cols_str: str,
-    square_size_str: str,
-    show_toast_callback: Callable[[str, bool], None],
-    update_progress_callback: Callable[[float], None],
-    set_ui_state_callback: Callable[[bool, str], None],
-    cancel_event: threading.Event | None = None,
-) -> None:
-    """Wrapper de compatibilidade para chamadas funcionais das views."""
-    _controller.calibrate_stereo(
-        selected_paths=selected_paths,
-        project_name_str=project_name_str,
-        rows_str=rows_str,
-        cols_str=cols_str,
-        square_size_str=square_size_str,
-        show_toast_callback=show_toast_callback,
-        update_progress_callback=update_progress_callback,
-        set_ui_state_callback=set_ui_state_callback,
-        cancel_event=cancel_event,
-    )

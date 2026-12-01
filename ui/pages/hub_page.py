@@ -1,121 +1,68 @@
-from collections.abc import Callable
-from pathlib import Path
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import flet as ft
 
-from ui.theme import (
-    COLOR_CARD_BG,
-    COLOR_CARD_HOVER,
-    COLOR_ICON,
-    COLOR_PRIMARY,
-    COLOR_SUBTEXT,
-    COLOR_TEXT,
-)
+from ui.components.nav_row_card import build_nav_row_card
+from ui.theme import COLOR_ICON, COLOR_SUBTEXT, COLOR_TEXT
 
 
 def create_generic_hub_page(
     page: ft.Page,
-    selected_paths: dict[str, Path],
+    selected_paths: dict[str, Any],
     on_navigate: Callable[[str], None],
-    main_icon: str,
+    main_icon: ft.IconData,
     title: str,
     subtitle: str,
-    options: list[dict[str, Any]],
+    options: Sequence[Any],
 ) -> ft.Container:
-    """Gera uma página de Hub genérica e polimórfica para menus de navegação intermediários.
-
-    Instancia um layout reutilizável contendo o título do módulo, subtítulo e uma grade
-    de cards selecionáveis (`build_option_card`), eliminando a necessidade de código
-    duplicado para hubs de navegação (ex: submenus de Calibração, Reconstrução, etc.).
+    """Constrói uma página intermediária (hub) com sub-opções de um módulo.
 
     Args:
-        page: Instância do Flet Page ativa na aplicação.
-        selected_paths: Dicionário compartilhado de caminhos selecionados pelo usuário.
-        on_navigate: Callback responsável por acionar o roteador de navegação principal.
-        main_icon: Nome do ícone principal do cabeçalho do Hub.
-        title: Título principal exibido no topo da página.
-        subtitle: Descrição/subtítulo explicativo sobre a funcionalidade do Hub.
-        options: Lista de dicionários contendo os dados dos cards ('title', 'description', 'icon', 'route_key').
+        page: Instância ativa da página Flet.
+        selected_paths: Dicionário compartilhado de caminhos selecionados.
+        on_navigate: Callback de navegação acionado ao clicar em uma sub-ferramenta.
+        main_icon: Ícone principal exibido no cabeçalho do hub.
+        title: Título do módulo.
+        subtitle: Subtítulo explicativo exibido abaixo do título.
+        options: Sequência de sub-opções (ModuleOption) disponíveis no hub.
 
     Returns:
-        ft.Container: Container Flet estruturado contendo a interface polimórfica do Hub.
+        Container Flet contendo o cabeçalho e os cards das sub-ferramentas.
     """
     _ = (page, selected_paths)
 
-    def build_option_card(
-        card_title: str,
-        description: str,
-        icon: str,
-        route_key: str,
-    ) -> ft.Container:
-        """Constrói um card clicável de opção estilizado para os submódulos da aplicação."""
-        return ft.Container(
-            content=ft.Column(
-                [
-                    ft.Icon(icon, size=40, color=COLOR_PRIMARY),
-                    ft.Text(
-                        card_title,
-                        size=18,
-                        weight=ft.FontWeight.BOLD,
-                        color=COLOR_TEXT,
-                    ),
-                    ft.Text(
-                        description,
-                        size=12,
-                        color=COLOR_SUBTEXT,
-                        text_align=ft.TextAlign.CENTER,
-                    ),
-                ],
-                alignment=ft.MainAxisAlignment.CENTER,
-                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-            ),
-            width=260,
-            height=190,
-            padding=20,
-            bgcolor=COLOR_CARD_BG,
-            border_radius=12,
-            ink=True,
-            on_click=lambda _: on_navigate(route_key),
-            on_hover=lambda e: setattr(
-                e.control,
-                "bgcolor",
-                COLOR_CARD_HOVER if e.data == "true" else COLOR_CARD_BG,
-            )
-            or e.control.update(),
-        )
-
-    # 1. Estruturação do Container principal com cabeçalho e grade dinâmica de opções
     return ft.Container(
         expand=True,
-        alignment=ft.alignment.center,
+        alignment=ft.Alignment.CENTER,
         padding=25,
         content=ft.Column(
             [
-                ft.Icon(main_icon, size=50, color=COLOR_ICON),
+                ft.Icon(main_icon, size=46, color=COLOR_ICON),
                 ft.Text(
                     title,
-                    size=26,
+                    size=24,
                     weight=ft.FontWeight.BOLD,
                     color=COLOR_TEXT,
                 ),
-                ft.Text(subtitle, color=COLOR_SUBTEXT),
-                ft.Container(height=20),
-                ft.Row(
-                    [
-                        build_option_card(
-                            card_title=opt["title"],
-                            description=opt["description"],
-                            icon=opt["icon"],
-                            route_key=opt["route_key"],
+                ft.Text(subtitle, size=13, color=COLOR_SUBTEXT),
+                ft.Container(height=12),
+                ft.Column(
+                    controls=[
+                        build_nav_row_card(
+                            title=opt.title,
+                            description=opt.description,
+                            icon=opt.icon,
+                            route_key=opt.route_key,
+                            on_navigate=on_navigate,
                         )
                         for opt in options
                     ],
-                    alignment=ft.MainAxisAlignment.CENTER,
-                    spacing=20,
-                    wrap=True,
+                    spacing=12,
+                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
                 ),
             ],
+            spacing=6,
             alignment=ft.MainAxisAlignment.CENTER,
             horizontal_alignment=ft.CrossAxisAlignment.CENTER,
         ),

@@ -1,175 +1,151 @@
 import logging
-import time
+import threading
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
-import yaml
-from tqdm import tqdm
-
-from src.reconstruction.reconstruction_utils import (
-    ColmapCommandBuilder,
-    copiar_configs_resources,
-    limpar_arquivos_intermediarios,
-    run_command,
-    setup_logger,
+from src.reconstruction.utils.colmap_cli_builder import ColmapCommandBuilder
+from src.reconstruction.utils.pipeline_runner import (
+    PipelineStep,
+    load_colmap_yaml_config,
+    run_reconstruction_pipeline,
 )
+from src.utils.cleanup import remove_intermediate_stereo_files
 
 logger = logging.getLogger(__name__)
 
 
 def run_mono_reconstruction(
-    pasta_frames: Path,
-    pasta_projeto_saida: Path,
+    frames_dir: Path,
+    output_project_dir: Path,
+    config_path: Path | None = None,
+    camera_params: str | None = None,
+    colmap_executable: str = "colmap",
     progress_callback: Callable[[float | None, str], None] | None = None,
-) -> bool:
-    """Pipeline COLMAP Monocular em 7 etapas utilizando parâmetros do colmap_config.yaml."""
-    pasta_projeto_saida.mkdir(parents=True, exist_ok=True)
-    arquivo_log = setup_logger(pasta_projeto_saida)
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Executa o pipeline completo de reconstrução 3D monocular via COLMAP em 7 etapas.
 
-    # Copia o colmap_config.yaml para a pasta do projeto e obtém o caminho de destino
-    caminho_yaml_copiado = copiar_configs_resources(pasta_projeto_saida)
+    Args:
+        frames_dir: Diretório contendo as imagens de entrada.
+        output_project_dir: Diretório raiz onde o projeto COLMAP será gerado.
+        config_path: Caminho opcional de um arquivo YAML de configuração.
+        camera_params: Parâmetros intrínsecos fixos no formato OPENCV, se disponíveis.
+        colmap_executable: Nome ou caminho do executável COLMAP.
+        progress_callback: Função opcional para reportar progresso à interface.
+        cancel_event: Evento de threading sinalizando interrupção pelo usuário.
 
-    # Carrega os parâmetros do YAML registrado
-    config_yaml = {}
-    if caminho_yaml_copiado and caminho_yaml_copiado.exists():
-        with open(caminho_yaml_copiado, encoding="utf-8") as f:
-            config_yaml = yaml.safe_load(f) or {}
+    Returns:
+        Dicionário com status da execução, diretório de saída e métricas de tempo.
 
-    # Definição dos caminhos do projeto
-    db_path = pasta_projeto_saida / "database.db"
-    pasta_esparsa = pasta_projeto_saida / "sparse"
-    pasta_densa = pasta_projeto_saida / "dense"
+    Raises:
+        FileNotFoundError: Se frames_dir não existir.
+        RuntimeError: Se o modelo esparso não for gerado na etapa de mapper.
+    """
+    if not frames_dir.is_dir():
+        raise FileNotFoundError(f"Diretório de frames não encontrado: '{frames_dir}'")
 
-    pasta_esparsa.mkdir(exist_ok=True)
-    pasta_densa.mkdir(exist_ok=True)
+    output_project_dir.mkdir(parents=True, exist_ok=True)
+    cfg = load_colmap_yaml_config(output_project_dir, config_path=config_path)
 
-    constructor = ColmapCommandBuilder()
+    db_path = output_project_dir / "database.db"
+    sparse_dir = output_project_dir / "sparse"
+    dense_dir = output_project_dir / "dense"
+    sparse_dir.mkdir(exist_ok=True)
+    dense_dir.mkdir(exist_ok=True)
 
-    # --- DEFINIÇÃO DAS ETAPAS UNIFICANDO YAML + CAMINHOS DINÂMICOS ---
-    etapas = [
-        # Etapa 1: Feature Extractor
-        (
-            constructor.build(
-                "feature_extractor",
-                {
-                    **config_yaml.get("feature_extractor", {}),
-                    "database_path": db_path,
-                    "image_path": pasta_frames,
-                },
-            ),
+    feat_opts = {
+        **cfg.get("feature_extractor", {}),
+        "database_path": db_path,
+        "image_path": frames_dir,
+    }
+    if camera_params:
+        feat_opts["ImageReader.camera_model"] = "OPENCV"
+        feat_opts["ImageReader.single_camera"] = True
+        feat_opts["ImageReader.camera_params"] = camera_params
+
+    cli = ColmapCommandBuilder(colmap_executable=colmap_executable)
+
+    def _verify_sparse() -> None:
+        if not (sparse_dir / "0").exists():
+            raise RuntimeError(
+                "Modelo esparso não gerado. Verifique a sobreposição ou calibração das imagens."
+            )
+
+    steps = [
+        PipelineStep(
             "Extração de Features",
+            cli.build("feature_extractor", feat_opts),
         ),
-        # Etapa 2: Matcher
-        (
-            constructor.build(
-                "sequential_matcher",
-                {
-                    **config_yaml.get("sequential_matcher", {}),
-                    "database_path": db_path,
-                },
-            ),
+        PipelineStep(
             "Matcher Sequencial",
+            cli.build(
+                "sequential_matcher",
+                {**cfg.get("sequential_matcher", {}), "database_path": db_path},
+            ),
         ),
-        # Etapa 3: Mapper
-        (
-            constructor.build(
+        PipelineStep(
+            "Reconstrução Esparsa",
+            cli.build(
                 "mapper",
                 {
-                    **config_yaml.get("mapper", {}),
+                    **cfg.get("mapper", {}),
                     "database_path": db_path,
-                    "image_path": pasta_frames,
-                    "output_path": pasta_esparsa,
+                    "image_path": frames_dir,
+                    "output_path": sparse_dir,
                 },
             ),
-            "Reconstrução Esparsa",
+            post_check=_verify_sparse,
         ),
-        # Etapa 4: Undistorter
-        (
-            constructor.build(
+        PipelineStep(
+            "Retificação de Imagens",
+            cli.build(
                 "image_undistorter",
                 {
-                    **config_yaml.get("image_undistorter", {}),
-                    "image_path": pasta_frames,
-                    "input_path": pasta_esparsa / "0",
-                    "output_path": pasta_densa,
+                    **cfg.get("image_undistorter", {}),
+                    "image_path": frames_dir,
+                    "input_path": sparse_dir / "0",
+                    "output_path": dense_dir,
                     "output_type": "COLMAP",
                 },
             ),
-            "Retificação de Imagens",
         ),
-        # Etapa 5: Patch Match
-        (
-            constructor.build(
-                "patch_match_stereo",
-                {
-                    **config_yaml.get("patch_match_stereo", {}),
-                    "workspace_path": pasta_densa,
-                },
-            ),
+        PipelineStep(
             "Estéreo Patch Match",
+            cli.build(
+                "patch_match_stereo",
+                {**cfg.get("patch_match_stereo", {}), "workspace_path": dense_dir},
+            ),
         ),
-        # Etapa 6: Fusion
-        (
-            constructor.build(
+        PipelineStep(
+            "Fusão (Point Cloud)",
+            cli.build(
                 "stereo_fusion",
                 {
-                    **config_yaml.get("stereo_fusion", {}),
-                    "workspace_path": pasta_densa,
-                    "output_path": pasta_densa / "modelo_fusionado.ply",
+                    **cfg.get("stereo_fusion", {}),
+                    "workspace_path": dense_dir,
+                    "output_path": dense_dir / "modelo_fusionado.ply",
                 },
             ),
-            "Fusão (Point Cloud)",
         ),
-        # Etapa 7: Poisson Mesher
-        (
-            constructor.build(
+        PipelineStep(
+            "Geração de Malha (Poisson)",
+            cli.build(
                 "poisson_mesher",
                 {
-                    **config_yaml.get("poisson_mesher", {}),
-                    "input_path": pasta_densa / "modelo_fusionado.ply",
-                    "output_path": pasta_densa / "malha_final.ply",
+                    **cfg.get("poisson_mesher", {}),
+                    "input_path": dense_dir / "modelo_fusionado.ply",
+                    "output_path": dense_dir / "malha_final.ply",
                 },
             ),
-            "Geração de Malha (Poisson)",
         ),
     ]
 
-    print(f"\n[RECONSTRUÇÃO MONO] Iniciando pipeline para o projeto: {pasta_projeto_saida.name}")
-    print(f"[LOG] Acompanhe os detalhes técnicos em: {arquivo_log.name}\n")
-
-    total_etapas = len(etapas)
-    try:
-        with tqdm(total=len(etapas), desc="Progresso COLMAP", unit="etapa", ncols=80) as barra:
-            for indice, (comando, descricao) in enumerate(etapas, 1):
-                barra.set_postfix_str(descricao)
-                logger.info(f"--- EXECUTANDO: {comando} ---")
-
-                if progress_callback:
-                    progresso_calculado = (indice - 1) / total_etapas
-                    progress_callback(progresso_calculado, f"Etapa {indice}/{total_etapas}: {descricao}")
-
-                inicio_etapa = time.time()
-                run_command(comando, progress_callback, f"Etapa {indice}/{total_etapas}: {descricao}")
-                tempo_decorrido = time.time() - inicio_etapa
-
-                tqdm.write(f"[TIMER] '{descricao}' concluída em {tempo_decorrido:.2f} segundos.")
-                logger.info(f"--- TEMPO '{descricao}': {tempo_decorrido:.2f}s ---")
-
-                # Verificação pós-Mapper
-                if indice == 3 and not (pasta_esparsa / "0").exists():
-                    raise RuntimeError("Modelo esparso não gerado. Verifique a qualidade das fotos ou a calibração.")
-
-                barra.update(1)
-
-        limpar_arquivos_intermediarios(pasta_projeto_saida)
-
-        if progress_callback:
-            progress_callback(1.0, "Reconstrução finalizada com sucesso!")
-        print("\n[SUCESSO] Reconstrução finalizada com sucesso!")
-        return True
-
-    except Exception as erro:
-        print(f"\n[ERRO FATAL] O pipeline falhou: {erro}")
-        print(f"[INFO] Verifique o arquivo {arquivo_log.name} para mais detalhes.")
-        logger.error(f"Erro fatal no pipeline mono: {erro}")
-        return False
+    return run_reconstruction_pipeline(
+        pipeline_name=f"Reconstrução Monocular ({output_project_dir.name})",
+        steps=steps,
+        project_dir=output_project_dir,
+        progress_callback=progress_callback,
+        cancel_event=cancel_event,
+        cleanup_fn=remove_intermediate_stereo_files,
+    )
