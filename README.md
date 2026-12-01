@@ -1,14 +1,17 @@
 # AugmentedRealityPy
 
-Plataforma modular em Python para fotogrametria e renderização de vistas sintéticas, projetada para transformar vídeos e conjuntos de imagens em modelos tridimensionais (3D) via **COLMAP** e **PyVista**, com interface gráfica desktop em **Flet**.
+Plataforma modular em Python para fotogrametria, renderização de vistas sintéticas e avaliação quantitativa 3D → 2D, projetada para transformar vídeos e conjuntos de imagens em modelos tridimensionais (3D) via **COLMAP**, **PyVista**, **YOLOv8/YOLO11** e **SAM 2.1**, com interface gráfica desktop em **Flet**.
 
 ---
 
 ## Módulos Ativos
 
 1. **Aquisição (`src/acquisition/`):** Extração e amostragem temporal configurável de *frames* a partir de arquivos de vídeo.
-2. **Reconstrução 3D (`src/reconstruction/`):** Pipelines automatizados do motor **COLMAP** para reconstrução Monocular (SfM) e Estéreo (com *rig bundle adjustment*).
-3. **Projeção 3D (`src/projection/`):** Renderização off-screen de vistas sintéticas alinhadas às poses das câmeras calibradas a partir da pasta raiz da reconstrução.
+2. **Calibração de Câmera (`src/camera_calibration/`):** Estimação de parâmetros intrínsecos monoculares e geometria epipolar estéreo (`rig_config.json`) via tabuleiro de xadrez.
+3. **Reconstrução 3D (`src/reconstruction/`):** Pipelines automatizados do motor **COLMAP** para reconstrução Monocular (SfM) e Estéreo (com *rig bundle adjustment* e escala métrica real).
+4. **Projeção 3D (`src/projection/`):** Renderização off-screen de vistas sintéticas alinhadas às poses das câmeras calibradas a partir da pasta raiz da reconstrução.
+5. **Métricas de Qualidade (`src/metrics/`):** Avaliação quantitativa das projeções 3D em relação às fotos reais combinando **YOLO** + **SAM 2.1** e 5 estratégias geométricas e visuais (Silhueta, Topologia, Normais 2.5D, Arestas Internas e Textura).
+6. **Treinamento YOLO (`src/training/`):** *Transfer learning* para detectores customizados ou regeneração dos pesos do objeto de referência (`resources/models/yolo_best.pt`).
 
 ---
 
@@ -16,22 +19,29 @@ Plataforma modular em Python para fotogrametria e renderização de vistas sint�
 
 ```text
 ├── resources/
-│   └── colmap_config.yaml   # Parâmetros padrão do pipeline COLMAP
+│   ├── colmap_config.yaml      # Parâmetros padrão do pipeline COLMAP
+│   ├── datasets/caixa/         # Dataset anotado de referência para treino YOLO
+│   ├── models/                 # Pesos ativos (yolo_best.pt / sam2.1_b.pt)
+│   └── sample_data/caixa/      # Conjunto de imagens estéreo de exemplo
 ├── src/
-│   ├── acquisition/         # Extração de frames de vídeo
-│   ├── projection/          # Leitura de binários COLMAP e renderização PyVista
-│   ├── reconstruction/      # Pipelines COLMAP Monocular e Estéreo
-│   ├── utils/               # Cronometragem, limpeza segura e progresso
-│   └── formats.py           # Extensões suportadas
+│   ├── acquisition/            # Extração de frames de vídeo
+│   ├── camera_calibration/     # Calibração monocular e estéreo
+│   ├── metrics/                # Estratégias de avaliação e extrator YOLO/SAM
+│   ├── projection/             # Leitura de binários COLMAP e renderização PyVista
+│   ├── reconstruction/         # Pipelines COLMAP Monocular e Estéreo
+│   ├── training/               # Preparação de dataset e treino YOLO
+│   ├── utils/                  # Cronometragem, limpeza segura e progresso
+│   └── formats.py              # Extensões suportadas
 ├── ui/
-│   ├── components/          # Scaffold de páginas, diálogos e seletores de I/O
-│   ├── controllers/         # Validação e execução em background
-│   ├── pages/               # Telas da aplicação
-│   ├── app_layout.py        # Moldura principal e navegação
-│   ├── registry.py          # Registro central de módulos e rotas
-│   └── router.py            # Resolução de views
-├── main.py                  # Ponto de entrada da aplicação (GUI)
-└── requirements.txt         # Dependências Python
+│   ├── components/             # Scaffold de páginas, diálogos e seletores de I/O
+│   ├── controllers/            # Validação e execução em background
+│   ├── pages/                  # Telas da aplicação
+│   ├── app_layout.py           # Moldura principal e navegação
+│   ├── registry.py             # Registro central de módulos e rotas
+│   └── router.py               # Resolução de views
+├── ARCHITECTURE.md             # Documentação detalhada da arquitetura e fluxo
+├── main.py                     # Ponto de entrada da aplicação (GUI)
+└── requirements.txt            # Dependências Python
 ```
 
 ---

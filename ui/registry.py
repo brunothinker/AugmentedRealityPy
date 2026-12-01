@@ -11,11 +11,13 @@ from ui.pages.calibration_page import (
 )
 from ui.pages.home_page import create_home_page
 from ui.pages.hub_page import create_generic_hub_page
+from ui.pages.metrics_page import create_metrics_page
 from ui.pages.projection_page import create_projection_page
 from ui.pages.reconstruction_page import (
     create_mono_reconstruction_page,
     create_stereo_reconstruction_page,
 )
+from ui.pages.training_page import create_training_page
 
 
 @dataclass(frozen=True)
@@ -149,6 +151,22 @@ MODULE_REGISTRY: list[ModuleDefinition] = [
         icon=ft.Icons.CAMERA_ROUNDED,
         route_key="projection",
         builder=create_projection_page,
+    ),
+    ModuleDefinition(
+        id="metrics",
+        title="Métricas de Qualidade",
+        description="Validação geométrica, topológica e visual das projeções 3D.",
+        icon=ft.Icons.ANALYTICS_ROUNDED,
+        route_key="metrics",
+        builder=create_metrics_page,
+    ),
+    ModuleDefinition(
+        id="training",
+        title="Treinamento YOLO",
+        description="Treine detectores customizados ou regenere os pesos do objeto de teste.",
+        icon=ft.Icons.MODEL_TRAINING_ROUNDED,
+        route_key="training",
+        builder=create_training_page,
     ),
 ]
 

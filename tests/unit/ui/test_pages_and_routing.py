@@ -16,9 +16,11 @@ def test_registry_and_parent_routes() -> None:
         "mono_reconstruction",
         "stereo_reconstruction",
         "projection",
+        "metrics",
+        "training",
     }
     assert expected_routes <= set(ROUTE_REGISTRY.keys())
-    assert len(MODULE_REGISTRY) == 4
+    assert len(MODULE_REGISTRY) == 6
 
     assert resolve_parent_route("home") is None
     assert resolve_parent_route("acquisition") == "home"

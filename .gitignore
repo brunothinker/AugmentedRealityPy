@@ -49,3 +49,11 @@ Thumbs.db
 
 # Repomix
 repomix-output*.xml
+
+# Modelos ML e cache GT
+resources/models/*.pt
+resources/sam_gt_cache/
+
+# Cache de datasets YOLO
+*.cache
+resources/training_runs/

@@ -13,7 +13,7 @@ def test_stereo_reconstruction_and_projection_e2e(
     caixa_stereo_dirs: tuple[Path, Path],
     fast_colmap_yaml: Path,
 ) -> None:
-    """Roda reconstrução estéreo real com assets/caixa e encadeia na projeção sintética."""
+    """Roda reconstrução estéreo real com resources/sample_data/caixa e encadeia na projeção sintética."""
     if shutil.which("colmap") is None:
         pytest.skip("Executável 'colmap' não encontrado no PATH.")
 

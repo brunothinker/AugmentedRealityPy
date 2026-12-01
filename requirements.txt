@@ -3,6 +3,10 @@ opencv-contrib-python
 numpy
 pyvista
 
+# Deep Learning (YOLO & SAM 2.1)
+torch
+ultralytics
+
 # Interface Gráfica
 flet==1.1.3
 

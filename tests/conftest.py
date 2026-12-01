@@ -12,21 +12,21 @@ def project_root() -> Path:
 
 
 @pytest.fixture(scope="session")
-def assets_dir(project_root: Path) -> Path:
-    return project_root / "assets"
+def resources_dir(project_root: Path) -> Path:
+    return project_root / "resources"
 
 
 @pytest.fixture(scope="session")
-def fast_colmap_yaml(assets_dir: Path) -> Path:
-    yaml_path = assets_dir / "colmap_config.yaml"
-    assert yaml_path.is_file(), f"YAML rápido de teste não encontrado: {yaml_path}"
+def fast_colmap_yaml(resources_dir: Path) -> Path:
+    yaml_path = resources_dir / "colmap_config.yaml"
+    assert yaml_path.is_file(), f"YAML padrão de teste não encontrado: {yaml_path}"
     return yaml_path
 
 
 @pytest.fixture(scope="session")
-def caixa_stereo_dirs(assets_dir: Path) -> tuple[Path, Path]:
-    left_dir = assets_dir / "caixa" / "esquerda"
-    right_dir = assets_dir / "caixa" / "direita"
+def caixa_stereo_dirs(resources_dir: Path) -> tuple[Path, Path]:
+    left_dir = resources_dir / "sample_data" / "caixa" / "esquerda"
+    right_dir = resources_dir / "sample_data" / "caixa" / "direita"
     assert left_dir.is_dir() and right_dir.is_dir()
     return left_dir, right_dir
 

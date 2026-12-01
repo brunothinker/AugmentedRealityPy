@@ -1,6 +1,6 @@
 # ==============================================================================
 # CONFIGURAÇÃO COLMAP - VERSÃO MÉDIA / EQUILIBRADA (UPGRADE DO SMOKE TEST)
-# Objetivo: Recuperar geometria real da caixa e textura legível em ~2-5 min
+# Objetivo: Recuperar geometria real da caixa e textura legível em ~5 min
 # (18 fotos) sem estourar 8GB VRAM / 16GB RAM.
 # ==============================================================================
 
