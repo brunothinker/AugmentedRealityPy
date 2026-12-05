@@ -1,5 +1,6 @@
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from ui.controllers.acquisition_controller import (
@@ -7,6 +8,10 @@ from ui.controllers.acquisition_controller import (
     AcquisitionParams,
 )
 from ui.controllers.base_controller import JobContext
+from ui.controllers.image_processing_controller import (
+    ImageProcessingController,
+    ImageProcessingParams,
+)
 from ui.controllers.projection_controller import ProjectionController
 from ui.controllers.reconstruction_controller import (
     MonoReconstructionController,
@@ -39,6 +44,49 @@ def test_acquisition_controller_validation(
                 break
             time.sleep(0.02)
         mock_fn.assert_called_once()
+
+
+def test_image_processing_controller_validation(
+    fake_page, caixa_stereo_dirs: tuple[Path, Path], tmp_path: Path
+) -> None:
+    left_dir, _ = caixa_stereo_dirs
+    ctrl = ImageProcessingController()
+    ctrl.use_execution_dialog = False
+
+    ctx_missing = JobContext(
+        page=fake_page,
+        selected_paths={"img_proc_output_dir": tmp_path},
+    )
+    ctrl.execute(ctx_missing, ImageProcessingParams(selected_filters=["clahe"]))
+    assert not ctrl.is_processing
+    assert len(fake_page.dialogs) == 1
+
+    ctx_ok = JobContext(
+        page=fake_page,
+        selected_paths={
+            "img_proc_input_dir": left_dir,
+            "img_proc_output_dir": tmp_path,
+        },
+    )
+    mock_result = SimpleNamespace(
+        processed_count=4,
+        output_dir=tmp_path / "out",
+        manifest_path=tmp_path / "out" / "manifest.json",
+        elapsed_seconds=0.1,
+    )
+    with patch(
+        "ui.controllers.image_processing_controller.run_image_processing",
+        return_value=mock_result,
+    ) as mock_proc:
+        ctrl.execute(
+            ctx_ok,
+            ImageProcessingParams(selected_filters=["clahe"]),
+        )
+        for _ in range(50):
+            if not ctrl.is_processing:
+                break
+            time.sleep(0.02)
+        mock_proc.assert_called_once()
 
 
 def test_reconstruction_controllers_validation(

@@ -11,6 +11,7 @@ from ui.pages.calibration_page import (
 )
 from ui.pages.home_page import create_home_page
 from ui.pages.hub_page import create_generic_hub_page
+from ui.pages.image_processing_page import create_image_processing_page
 from ui.pages.metrics_page import create_metrics_page
 from ui.pages.projection_page import create_projection_page
 from ui.pages.reconstruction_page import (
@@ -115,6 +116,14 @@ MODULE_REGISTRY: list[ModuleDefinition] = [
         icon=ft.Icons.THEATERS_ROUNDED,
         route_key="acquisition",
         builder=create_extract_frames_page,
+    ),
+    ModuleDefinition(
+        id="image_processing",
+        title="Processamento de Imagens",
+        description="Aplicação de filtros de contraste, nitidez, exposição e redução de ruído.",
+        icon=ft.Icons.AUTO_FIX_HIGH_ROUNDED,
+        route_key="image_processing",
+        builder=create_image_processing_page,
     ),
     ModuleDefinition(
         id="calibration",

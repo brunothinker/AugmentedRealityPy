@@ -1,6 +1,6 @@
 # Arquitetura do Sistema — AugmentedRealityPy
 
-Este documento apresenta uma visão geral de como o **AugmentedRealityPy** foi estruturado, o papel de cada módulo e como preparar dados e utilizar o fluxo completo — desde a captura de vídeos até a reconstrução 3D, renderização de vistas virtuais e avaliação de qualidade.
+Este documento apresenta uma visão geral de como o **AugmentedRealityPy** foi estruturado, o papel de cada módulo e como preparar dados e utilizar o fluxo completo — desde a captura de vídeos até o pré-processamento, reconstrução 3D, renderização de vistas virtuais e avaliação de qualidade.
 
 ---
 
@@ -8,7 +8,7 @@ Este documento apresenta uma visão geral de como o **AugmentedRealityPy** foi e
 
 O projeto foi construído em **duas camadas desacopladas** para facilitar a manutenção, a realização de testes automatizados e o reaproveitamento do código:
 
-1. **Camada de Processamento (`src/`):** Contém toda a lógica de visão computacional, fotogrametria, renderização 3D, inteligência artificial e cálculos de métricas. Essa camada não depende da interface gráfica e pode ser executada via scripts ou testes.
+1. **Camada de Processamento (`src/`):** Contém toda a lógica de visão computacional, pré-processamento de imagens, fotogrametria, renderização 3D, inteligência artificial e cálculos de métricas. Essa camada não depende da interface gráfica e pode ser executada via scripts ou testes.
 2. **Camada de Interface Gráfica (`ui/`):** Desenvolvida em **Flet**, funciona como uma casca visual organizada no padrão **Page → Controller → Engine**:
    * **Pages (`ui/pages/`):** Formulários onde o usuário escolhe pastas e preenche parâmetros.
    * **Controllers (`ui/controllers/`):** Validam os campos digitados, abrem a janela de progresso/logs e executam o processamento em segundo plano (*threads*) para não travar a tela.
@@ -17,20 +17,22 @@ O projeto foi construído em **duas camadas desacopladas** para facilitar a manu
 ### Fluxo de Dados entre os Módulos
 
 ```text
-[Vídeo] ──► 1. Aquisição ──► [Frames / Fotos]
-                                    │
-       ┌────────────────────────────┴────────────────────────────┐
-       ▼                                                         ▼
-2. Calibração (Opcional)                                 3. Reconstrução 3D
-   [Parâmetros da Lente / Rig]                              [Malha 3D (.ply) + Poses]
-                                                                 │
-                                                                 ▼
-6. Treinamento YOLO ──► [Pesos do Detector (.pt)] ◄──── 4. Projeção 3D
-                                │                                │
-                                └──────────────► 5. Métricas ◄───┘
-                                                     │
-                                                     ▼
-                                         [Relatórios JSON e CSV]
+[Vídeo] ──► 1. Aquisição ──► [Frames / Fotos] ──► 2. Processamento de Imagens (Opcional)
+                                    │                                │
+                                    └───────────────┬────────────────┘
+                                                    ▼
+       ┌────────────────────────────────────────────┴────────────────────────────────────────────┐
+       ▼                                                                                         ▼
+3. Calibração (Opcional)                                                                  4. Reconstrução 3D
+   [Parâmetros da Lente / Rig]                                                               [Malha 3D (.ply) + Poses]
+                                                                                                 │
+                                                                                                 ▼
+7. Treinamento YOLO ──► [Pesos do Detector (.pt)] ◄────────────────────────────────────── 5. Projeção 3D
+                                │                                                                │
+                                └────────────────────────────────────────────────► 6. Métricas ◄─┘
+                                                                                       │
+                                                                                       ▼
+                                                                           [Relatórios JSON e CSV]
 ```
 
 ---
@@ -42,14 +44,19 @@ O projeto foi construído em **duas camadas desacopladas** para facilitar a manu
 * **Como funciona:** Lê os metadados do vídeo (FPS original e resolução) e salva quadros em intervalos regulares de acordo com o **FPS desejado** pelo usuário. Utiliza gravação atômica (salva em arquivo temporário antes de renomear) para evitar imagens corrompidas caso o processo seja interrompido.
 * **Como usar:** Informe o vídeo de entrada, a pasta de destino, o nome do projeto e a taxa de quadros por segundo (ex.: `5 FPS` extrai 5 fotos por segundo de vídeo).
 
-### 2.2. Calibração de Câmera (`src/camera_calibration/`)
+### 2.2. Processamento de Imagens (`src/image_processing/`)
+* **O que faz:** Aplica filtros de pré-processamento em lote nas imagens antes da calibração ou reconstrução 3D para melhorar contraste, nitidez ou reduzir ruído.
+* **Como funciona:** Carrega as imagens mantendo a hierarquia de subpastas (como `esquerda/` e `direita/`), aplica sequencialmente os filtros selecionados (`grayscale`, `clahe`, `bilateral`, `gamma` e `unsharp_mask` registrados em `FILTER_REGISTRY`), grava as saídas de forma atômica e gera um manifesto JSON (`manifest.json`) com o histórico das operações aplicadas.
+* **Como usar:** Selecione a pasta de origem com as imagens, a pasta de destino e marque os filtros desejados na ordem de aplicação.
+
+### 2.3. Calibração de Câmera (`src/camera_calibration/`)
 * **O que faz:** Descobre as características ópticas internas da câmera (distância focal e distorção das lentes) e, no modo estéreo, a posição física exata entre duas câmeras.
 * **Como funciona:** Procura os cantos internos de um **tabuleiro de xadrez** fotografado em vários ângulos.
   * **Monocular:** Gera um arquivo `.txt` com os parâmetros no formato `OPENCV` esperado pelo COLMAP.
   * **Estéreo:** Calcula os parâmetros das câmeras esquerda e direita, a distância real entre elas (*baseline* em milímetros e metros) e exporta o arquivo `rig_config.json`.
 * **Como usar:** Fotografe um tabuleiro impresso em diferentes inclinações, informe a quantidade de quinas internas (largura × altura) e o tamanho real de cada quadrado em milímetros.
 
-### 2.3. Reconstrução 3D (`src/reconstruction/`)
+### 2.4. Reconstrução 3D (`src/reconstruction/`)
 * **O que faz:** Reconstrói um objeto ou cena em 3D a partir de fotografias, gerando uma nuvem de pontos e uma malha poligonal texturizada (`malha_final.ply`).
 * **Como funciona:** Orquestra o motor **COLMAP** em etapas sequenciais configuradas pelo arquivo `resources/colmap_config.yaml`:
   1. *Extração de Features (SIFT)* e *Matching* entre fotos vizinhas.
@@ -60,12 +67,12 @@ O projeto foi construído em **duas camadas desacopladas** para facilitar a manu
   * **Monocular:** Selecione a pasta com as fotos do objeto e a pasta de destino.
   * **Estéreo:** Selecione uma pasta raiz contendo **exatamente 2 subpastas** (ex.: `esquerda/` e `direita/`) com fotos sincronizadas e informe a distância física entre as lentes em metros.
 
-### 2.4. Projeção 3D (`src/projection/`)
+### 2.5. Projeção 3D (`src/projection/`)
 * **O que faz:** Tira "fotos virtuais" da malha 3D reconstruída exatamente dos mesmos ângulos e lentes das fotos reais originais.
 * **Como funciona:** Lê os arquivos binários gerados pelo COLMAP (`cameras.bin` e `images.bin`) para recuperar a posição, rotação e campo de visão (FOV) de cada câmera. Em seguida, carrega a malha `.ply` no **PyVista** (renderização *off-screen*, sem abrir janela 3D) e salva cada vista renderizada em `.png`, mantendo a separação em `esquerda/` e `direita/` quando aplicável.
 * **Como usar:** Selecione a pasta raiz de uma reconstrução concluída e a pasta de destino.
 
-### 2.5. Métricas de Qualidade (`src/metrics/`)
+### 2.6. Métricas de Qualidade (`src/metrics/`)
 * **O que faz:** Compara objetivamente cada vista renderizada (3D → 2D) com a foto real correspondente para medir o quão fiel ficou a reconstrução.
 * **Como funciona:**
   1. Usa o detector **YOLO** (`yolo_best.pt`) para localizar o objeto na imagem e o modelo **SAM 2.1** para recortar sua silhueta exata (*Ground Truth* nas fotos reais fica em cache em `resources/sam_gt_cache/` para acelerar reexecuções).
@@ -77,7 +84,7 @@ O projeto foi construído em **duas camadas desacopladas** para facilitar a manu
      * **Textura:** Avalia nitidez estrutural (*SSIM*) e fidelidade de cores (*correlação HSV*).
 * **Como usar:** Aponte para a pasta gerada pela **Projeção 3D**, a pasta com as **Fotos Reais** originais e a pasta de saída. O módulo gera os arquivos `resumo_metricas.json`, `resumo_metricas.csv` e `detalhes_por_vista.csv`.
 
-### 2.6. Treinamento YOLO (`src/training/`)
+### 2.7. Treinamento YOLO (`src/training/`)
 * **O que faz:** Ensina a inteligência artificial a encontrar o seu objeto de interesse nas imagens para que o módulo de Métricas consiga recortá-lo automaticamente.
 * **Como funciona:** Realiza *transfer learning* a partir de um modelo pré-treinado leve (como `yolov8n.pt` ou `yolo11n.pt`). Ao concluir o treino, salva automaticamente os logs e os melhores pesos (`yolo_best.pt`) dentro do próprio repositório (`resources/training_runs/<nome_do_projeto>`) — sem exigir escolha de pasta de destino — e, se a opção estiver marcada, copia automaticamente esse arquivo para `resources/models/yolo_best.pt`, ativando-o imediatamente no módulo de Métricas.
 

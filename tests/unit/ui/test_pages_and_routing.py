@@ -9,6 +9,7 @@ def test_registry_and_parent_routes() -> None:
     expected_routes = {
         "home",
         "acquisition",
+        "image_processing",
         "calibration",
         "mono_calibration",
         "stereo_calibration",
@@ -20,10 +21,11 @@ def test_registry_and_parent_routes() -> None:
         "training",
     }
     assert expected_routes <= set(ROUTE_REGISTRY.keys())
-    assert len(MODULE_REGISTRY) == 6
+    assert len(MODULE_REGISTRY) == 7
 
     assert resolve_parent_route("home") is None
     assert resolve_parent_route("acquisition") == "home"
+    assert resolve_parent_route("image_processing") == "home"
     assert resolve_parent_route("calibration") == "home"
     assert resolve_parent_route("mono_calibration") == "calibration"
     assert resolve_parent_route("stereo_calibration") == "calibration"

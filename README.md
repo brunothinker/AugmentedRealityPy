@@ -7,11 +7,12 @@ Plataforma modular em Python para fotogrametria, renderização de vistas sinté
 ## Módulos Ativos
 
 1. **Aquisição (`src/acquisition/`):** Extração e amostragem temporal configurável de *frames* a partir de arquivos de vídeo.
-2. **Calibração de Câmera (`src/camera_calibration/`):** Estimação de parâmetros intrínsecos monoculares e geometria epipolar estéreo (`rig_config.json`) via tabuleiro de xadrez.
-3. **Reconstrução 3D (`src/reconstruction/`):** Pipelines automatizados do motor **COLMAP** para reconstrução Monocular (SfM) e Estéreo (com *rig bundle adjustment* e escala métrica real).
-4. **Projeção 3D (`src/projection/`):** Renderização off-screen de vistas sintéticas alinhadas às poses das câmeras calibradas a partir da pasta raiz da reconstrução.
-5. **Métricas de Qualidade (`src/metrics/`):** Avaliação quantitativa das projeções 3D em relação às fotos reais combinando **YOLO** + **SAM 2.1** e 5 estratégias geométricas e visuais (Silhueta, Topologia, Normais 2.5D, Arestas Internas e Textura).
-6. **Treinamento YOLO (`src/training/`):** *Transfer learning* para detectores customizados ou regeneração dos pesos do objeto de referência (`resources/models/yolo_best.pt`).
+2. **Processamento de Imagens (`src/image_processing/`):** Aplicação em lote de filtros de pré-processamento (`grayscale`, `clahe`, `bilateral`, `gamma` e `unsharp_mask`) com rastreabilidade via `manifest.json`.
+3. **Calibração de Câmera (`src/camera_calibration/`):** Estimação de parâmetros intrínsecos monoculares e geometria epipolar estéreo (`rig_config.json`) via tabuleiro de xadrez.
+4. **Reconstrução 3D (`src/reconstruction/`):** Pipelines automatizados do motor **COLMAP** para reconstrução Monocular (SfM) e Estéreo (com *rig bundle adjustment* e escala métrica real).
+5. **Projeção 3D (`src/projection/`):** Renderização off-screen de vistas sintéticas alinhadas às poses das câmeras calibradas a partir da pasta raiz da reconstrução.
+6. **Métricas de Qualidade (`src/metrics/`):** Avaliação quantitativa das projeções 3D em relação às fotos reais combinando **YOLO** + **SAM 2.1** e 5 estratégias geométricas e visuais (Silhueta, Topologia, Normais 2.5D, Arestas Internas e Textura).
+7. **Treinamento YOLO (`src/training/`):** *Transfer learning* para detectores customizados ou regeneração dos pesos do objeto de referência (`resources/models/yolo_best.pt`).
 
 ---
 
@@ -26,6 +27,7 @@ Plataforma modular em Python para fotogrametria, renderização de vistas sinté
 ├── src/
 │   ├── acquisition/            # Extração de frames de vídeo
 │   ├── camera_calibration/     # Calibração monocular e estéreo
+│   ├── image_processing/       # Filtros em lote, manifesto e escrita atômica
 │   ├── metrics/                # Estratégias de avaliação e extrator YOLO/SAM
 │   ├── projection/             # Leitura de binários COLMAP e renderização PyVista
 │   ├── reconstruction/         # Pipelines COLMAP Monocular e Estéreo
