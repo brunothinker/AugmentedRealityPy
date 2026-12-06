@@ -7,6 +7,9 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+if os.name == "posix":
+    os.environ.setdefault("VTK_DEFAULT_OPENGL_WINDOW", "vtkEGLRenderWindow")
+
 import numpy as np
 import pyvista as pv
 
@@ -48,6 +51,26 @@ def _atomic_save_screenshot(plotter: pv.Plotter, target_path: Path) -> None:
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
         raise
+
+
+def _configure_mesh_appearance(
+    plotter: pv.Plotter, mesh: pv.DataSet | pv.MultiBlock
+) -> None:
+    """Adiciona a malha 3D ao Plotter preservando cores por vértice ou textura."""
+    if isinstance(mesh, pv.DataSet) and (
+        mesh.active_scalars_name is not None
+        or "RGB" in mesh.point_data
+        or "Colors" in mesh.point_data
+    ):
+        plotter.add_mesh(mesh, rgb=True, smooth_shading=True)
+    elif hasattr(mesh, "textures") and len(mesh.textures) > 0:
+        plotter.add_mesh(
+            mesh,
+            texture=next(iter(mesh.textures.values())),
+            smooth_shading=True,
+        )
+    else:
+        plotter.add_mesh(mesh, smooth_shading=True)
 
 
 def render_synthetic_views(
@@ -114,10 +137,12 @@ def render_synthetic_views(
         first_cam = cameras[poses[0].camera_id]
 
         plotter = pv.Plotter(
-            off_screen=True, window_size=(first_cam.width, first_cam.height)
+            off_screen=True,
+            window_size=[int(first_cam.width), int(first_cam.height)],
         )
-        plotter.set_background(background_color)
-        plotter.add_mesh(mesh, smooth_shading=True)
+        plotter.background_color = pv.Color(background_color)
+        plotter.enable_eye_dome_lighting()  # type: ignore[call-arg]
+        _configure_mesh_appearance(plotter, mesh)
 
         start_time = time.perf_counter()
         try:
@@ -126,8 +151,9 @@ def render_synthetic_views(
                     raise InterruptedError("CANCELLED_BY_USER")
 
                 cam = cameras[pose.camera_id]
-                if plotter.window_size != (cam.width, cam.height):
-                    plotter.window_size = (cam.width, cam.height)
+                cam_size = [int(cam.width), int(cam.height)]
+                if list(plotter.window_size) != cam_size:
+                    plotter.window_size = cam_size
 
                 # Converte pose world-to-camera do COLMAP para vetores de câmera do VTK/PyVista
                 w2c = pose.world_to_camera_matrix()
@@ -139,14 +165,24 @@ def render_synthetic_views(
                 fy = cam.focal_length_y
                 fov_y = float(np.degrees(2.0 * np.arctan(cam.height / (2.0 * fy))))
 
-                plotter.camera.position = tuple(cam_pos)
-                plotter.camera.focal_point = tuple(cam_pos + view_dir)
-                plotter.camera.up = tuple(up_vec)
+                plotter.camera_position = [
+                    tuple(cam_pos),
+                    tuple(cam_pos + view_dir),
+                    tuple(up_vec),
+                ]
                 plotter.camera.view_angle = fov_y
+                plotter.render()
 
                 out_file = organize_rendered_views(output_dir, pose.name)
                 _atomic_save_screenshot(plotter, out_file)
                 rendered_count += 1
+                logger.info(
+                    "[OK] Vista %d/%d renderizada: %s (faltam %d)",
+                    idx,
+                    total,
+                    out_file.name,
+                    total - idx,
+                )
 
                 elapsed = time.perf_counter() - start_time
                 eta = (elapsed / idx) * (total - idx) if idx < total else 0.0
